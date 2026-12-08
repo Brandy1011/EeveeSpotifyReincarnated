@@ -7,9 +7,11 @@ enum LyricsSource: Int, CaseIterable, CustomStringConvertible {
     case petit = 3
     case notReplaced = 4
     case spicylyrics = 5
+    case qqmusic = 6
+    case netease = 7
 
     public static var allCases: [LyricsSource] {
-        return [.spicylyrics, .lrclib, .genius, .petit]
+        return [.qqmusic, .netease, .spicylyrics, .lrclib, .genius, .petit]
     }
 
     var description: String {
@@ -19,6 +21,8 @@ enum LyricsSource: Int, CaseIterable, CustomStringConvertible {
         case .petit:        return "PetitLyrics"
         case .notReplaced:  return "Spotify"
         case .spicylyrics:  return "SpicyLyrics"
+        case .qqmusic:      return "QQ音乐"
+        case .netease:      return "网易云音乐"
         }
     }
 
@@ -28,6 +32,6 @@ enum LyricsSource: Int, CaseIterable, CustomStringConvertible {
     var supportsCustomLyricsView: Bool { isReplacingLyrics && self != .genius }
 
     static var defaultSource: LyricsSource {
-        .spicylyrics
+        .qqmusic
     }
 }
