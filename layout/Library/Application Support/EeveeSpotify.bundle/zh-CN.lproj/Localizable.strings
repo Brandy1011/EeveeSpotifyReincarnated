@@ -33,6 +33,8 @@ lyrics_source = "歌词来源";
 lyrics_source_description = "可以自由选择自己喜欢的歌词来源。\n\nGenius：拥有最优质的歌词，提供最多的歌曲，歌词更新速度最快。但是，不会进行实时同步。\nLRCLIB：最开放的服务，提供实时同步的歌词。但是，它缺少很多歌曲的歌词。";
 lyrics_additional_info = "如果插件无法找到歌曲或处理歌词，将看到 “无法加载这首歌的歌词” 的提示。使用 Genius 时，由于插件搜索歌曲的方式，某些歌词可能会有误。在大多数情况下，它都正常工作。";
 petitlyrics_description = "PetitLyrics：提供大量实时同步的日语歌词和一些国际歌词。";
+"qqmusic_description" = "QQ音乐：中文歌词最全的来源之一，含实时同步歌词与专辑封面。搜索通过 QQ 音乐接口，歌词与封面由 Meting 提供。QQ 音乐没有匹配时，会自动改用网易云音乐。";
+"netease_description" = "网易云音乐：中文歌词覆盖广，含实时同步歌词与专辑封面，由 Meting 提供。";
 
 genius_fallback = "回退到 Genius";
 genius_fallback_description = "如果 %@ 有问题，将使用 Genius 加载歌词。";
