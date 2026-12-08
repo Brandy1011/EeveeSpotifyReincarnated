@@ -5,7 +5,8 @@ import Foundation
 /// One search result from the Meting API (`type=search`).
 /// The `lrc` / `pic` fields are complete URLs: `lrc` is the time-synced
 /// lyrics text, `pic` is the album cover image.
-private struct MetingTrack: Decodable {
+/// (internal, not private: the base class's internal members use this type.)
+struct MetingTrack: Decodable {
     var name: String
     var artist: String
     var url: String?
@@ -14,7 +15,8 @@ private struct MetingTrack: Decodable {
 }
 
 /// Which music platform the Meting API should query.
-private enum MetingServer: String {
+/// (internal, not private: the base class's internal members use this type.)
+enum MetingServer: String {
     /// NetEase Cloud Music.
     case netease
     /// QQ Music (tencent). NOTE: the public Meting deployment used here
