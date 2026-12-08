@@ -1,0 +1,505 @@
+import Foundation
+
+// MARK: - Meting API (NetEase / KuGou / Kuwo ...)
+
+/// One search result from the Meting API (`type=search`).
+/// The `lrc` / `pic` fields are complete URLs: `lrc` is the time-synced
+/// lyrics text, `pic` is the album cover image.
+private struct MetingTrack: Decodable {
+    var name: String
+    var artist: String
+    var url: String?
+    var pic: String?
+    var lrc: String?
+}
+
+/// Which music platform the Meting API should query.
+private enum MetingServer: String {
+    /// NetEase Cloud Music.
+    case netease
+    /// QQ Music (tencent). NOTE: the public Meting deployment used here
+    /// (`api.qijieya.cn`) does not implement Tencent *search* (it answers
+    /// every search with `[]`); it does serve Tencent *lyrics* for a known
+    /// song id. QQ Music search therefore goes through QQ's own search API
+    /// (see `QQMusicLyricsRepository`); this enum case is kept for the
+    /// lyrics/cover fetch only.
+    case tencent
+}
+
+/// Lyrics (and cover art) through the public Meting API
+/// (`https://api.qijieya.cn/meting/`), the same API the MusicSquare web
+/// player uses. Meting wraps the platforms' own endpoints, so no platform
+/// account, cookie or API key is needed.
+///
+/// Search results are matched to the requested track by title + artist
+/// (same strategy as `GeniusLyricsRepository.mostRelevantHitResult`);
+/// a result is only accepted when its title matches, so a wrong song's
+/// lyrics are never returned. When nothing matches, `LyricsError.noSuchSong`
+/// is thrown and the tweak's Genius fallback runs, exactly like the other
+/// providers.
+class MetingLyricsRepository: LyricsRepository {
+    /// Public Meting API host. Kept as a constant (not a user setting) so
+    /// no `LyricsOptions` migration is needed.
+    static let metingApiBase = "https://api.qijieya.cn/meting/"
+
+    let server: MetingServer
+    /// Display name used as the lyrics credit, e.g. "网易云音乐".
+    let providerCredit: String
+
+    let session: URLSession
+
+    init(server: MetingServer, providerCredit: String) {
+        self.server = server
+        self.providerCredit = providerCredit
+
+        let configuration = URLSessionConfiguration.default
+        configuration.httpAdditionalHeaders = [
+            "User-Agent": "EeveeSpotify v\(EeveeSpotify.version) https://github.com/whoeevee/EeveeSpotify"
+        ]
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 10
+        configuration.allowsExpensiveNetworkAccess = true
+        configuration.allowsConstrainedNetworkAccess = true
+        configuration.waitsForConnectivity = false
+
+        session = URLSession(configuration: configuration)
+    }
+
+    /// Synchronous fetch that honours the tweak's download gating, mirroring
+    /// `GeniusLyricsRepository.perform`.
+    func fetchData(from url: URL) throws -> Data {
+        let request = URLRequest(url: url)
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var data: Data?
+        var error: Error?
+
+        let task = session.dataTask(with: request) { responseData, _, err in
+            error = err
+            data = responseData
+            semaphore.signal()
+        }
+
+        try LyricsDownloadHTTP.start(task)
+        try LyricsDownloadHTTP.wait(semaphore, task: task, accepting: [404])
+
+        if let error = error {
+            throw error
+        }
+
+        guard let data else {
+            throw LyricsError.decodingError
+        }
+        return data
+    }
+
+    /// Synchronous POST with a JSON body, for QQ's musicu search API.
+    func postJSON(to url: URL, body: [String: Any]) throws -> Data {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var data: Data?
+        var error: Error?
+
+        let task = session.dataTask(with: request) { responseData, _, err in
+            error = err
+            data = responseData
+            semaphore.signal()
+        }
+
+        try LyricsDownloadHTTP.start(task)
+        try LyricsDownloadHTTP.wait(semaphore, task: task, accepting: [404])
+
+        if let error = error {
+            throw error
+        }
+
+        guard let data else {
+            throw LyricsError.decodingError
+        }
+        return data
+    }
+
+    private func searchTracks(_ keyword: String) throws -> [MetingTrack] {
+        var components = URLComponents(string: Self.metingApiBase)!
+        components.queryItems = [
+            URLQueryItem(name: "server", value: server.rawValue),
+            URLQueryItem(name: "type", value: "search"),
+            URLQueryItem(name: "id", value: keyword),
+            URLQueryItem(name: "limit", value: "5"),
+        ]
+        guard let url = components.url else {
+            throw LyricsError.decodingError
+        }
+
+        let data = try fetchData(from: url)
+        do {
+            return try JSONDecoder().decode([MetingTrack].self, from: data)
+        } catch {
+            let body = String(data: data, encoding: .utf8) ?? "<non-utf8>"
+            writeDebugLog("[Meting:\(server.rawValue)] Decode error for '\(keyword)': \(error). Body: \(body.prefix(300))")
+            throw LyricsError.decodingError
+        }
+    }
+
+    /// Best match for the requested track. Title must match; artist breaks
+    /// ties. Returns nil when nothing matches the title, so the caller can
+    /// try the next query form instead of returning a wrong song's lyrics.
+    func bestMatch(
+        tracks: [MetingTrack],
+        title: String,
+        artist: String
+    ) -> MetingTrack? {
+        let strippedArtist = artist.strippedTrackTitle
+
+        let matchingByTitle = tracks.filter {
+            $0.name.containsInsensitive(title) || title.containsInsensitive($0.name)
+        }
+        let matchingByBoth = matchingByTitle.filter {
+            $0.artist.containsInsensitive(strippedArtist)
+                || $0.artist.containsInsensitive(artist)
+        }
+
+        if !matchingByBoth.isEmpty { return matchingByBoth.first }
+        if !matchingByTitle.isEmpty { return matchingByTitle.first }
+        return nil
+    }
+
+    /// Parses LRC text into lines. Handles several `[mm:ss.xx]` tags on one
+    /// line (one entry per tag), skips metadata tags (`[ti:]`, `[ar:]`,
+    /// `[offset:]`, ...), and falls back to plain lines when a track has no
+    /// timestamps at all.
+    func parseLRC(_ text: String) -> (lines: [LyricsLineDto], timeSynced: Bool) {
+        let tagPattern = "\\[(\\d+):(\\d+(?:\\.\\d+)?)\\]"
+        guard let tagRegex = try? NSRegularExpression(pattern: tagPattern) else {
+            return ([], false)
+        }
+
+        var lines: [LyricsLineDto] = []
+        var plainLines: [String] = []
+
+        for rawLine in text.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+
+            let nsLine = line as NSString
+            let range = NSRange(location: 0, length: nsLine.length)
+            let matches = tagRegex.matches(in: line, range: range)
+
+            if matches.isEmpty {
+                // Metadata tag ([ti:], [ar:], [by:], [offset:], ...) or
+                // untimestamped text. Metadata is skipped; plain text is
+                // kept only as a fallback when no timestamped lines exist.
+                if line.hasPrefix("[") { continue }
+                plainLines.append(line)
+                continue
+            }
+
+            let content = line.removeMatches("\\[.*?\\]")
+                .trimmingCharacters(in: .whitespaces)
+
+            for match in matches {
+                let minute = Int(nsLine.substring(with: match.range(at: 1))) ?? 0
+                let seconds = Float(nsLine.substring(with: match.range(at: 2))) ?? 0
+                lines.append(LyricsLineDto(
+                    content: content.lyricsNoteIfEmpty,
+                    offsetMs: minute * 60 * 1000 + Int(seconds * 1000)
+                ))
+            }
+        }
+
+        if !lines.isEmpty {
+            lines.sort { ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0) }
+            return (lines, true)
+        }
+        return (plainLines.map { LyricsLineDto(content: $0) }, false)
+    }
+
+    /// Fetches LRC text from a complete lyrics URL (the Meting `lrc` field).
+    /// Some deployments return the lyrics as JSON (`{"lyric": "..."}`), so
+    /// that shape is handled too.
+    func lyricsText(from lrcURL: URL) throws -> String {
+        let data = try fetchData(from: lrcURL)
+        var text = String(data: data, encoding: .utf8) ?? ""
+        if text.trimmingCharacters(in: .whitespaces).hasPrefix("{"),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let lyric = json["lyric"] as? String {
+            text = lyric
+        }
+        return text
+    }
+
+    /// Lyrics for one matched Meting track.
+    func lyrics(for track: MetingTrack) throws -> LyricsDto {
+        guard let lrcString = track.lrc, let lrcURL = URL(string: lrcString) else {
+            throw LyricsError.noSuchSong
+        }
+
+        let (lines, timeSynced) = parseLRC(try lyricsText(from: lrcURL))
+        guard !lines.isEmpty else {
+            throw LyricsError.noSuchSong
+        }
+
+        return LyricsDto(
+            lines: lines,
+            timeSynced: timeSynced,
+            romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+            providerCredit: providerCredit,
+            coverArtURL: track.pic
+        )
+    }
+
+    func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
+        let strippedTitle = query.title.strippedTrackTitle
+
+        // Query forms, most specific first. The Meting search is
+        // occasionally flaky for Chinese keywords (it can return an empty
+        // list and recover a moment later), so each form is tried in turn
+        // instead of giving up after the first empty result.
+        let keywords = [
+            "\(strippedTitle) \(query.primaryArtist)",
+            strippedTitle,
+            query.primaryArtist,
+        ]
+
+        for keyword in keywords {
+            guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+
+            let tracks: [MetingTrack]
+            do {
+                tracks = try searchTracks(keyword)
+            } catch {
+                // A failed download request is not a missing song
+                // (mirrors LrclibLyricsRepository).
+                if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
+                throw LyricsError.noSuchSong
+            }
+
+            if let track = bestMatch(tracks: tracks, title: strippedTitle, artist: query.primaryArtist) {
+                return try lyrics(for: track)
+            }
+        }
+
+        throw LyricsError.noSuchSong
+    }
+}
+
+/// NetEase Cloud Music lyrics + cover art (via the Meting API,
+/// `server=netease`). Verified end to end: search, time-synced LRC and
+/// cover URL all return for Chinese songs.
+final class NetEaseLyricsRepository: MetingLyricsRepository {
+    static let shared = NetEaseLyricsRepository()
+
+    private init() {
+        super.init(server: .netease, providerCredit: "网易云音乐")
+    }
+}
+
+// MARK: - QQ Music (musicu search + Meting lyrics)
+
+/// One song from QQ's musicu search response. `singer` is a plain string
+/// in the desktop search response, but an array of singer objects in some
+/// variants, so both shapes are accepted.
+private struct QQSong: Decodable {
+    var name: String
+    var songmid: String
+    var singer: String
+    var albumMid: String
+
+    private enum CodingKeys: String, CodingKey {
+        case name, songmid, singer, album
+    }
+
+    private struct QQAlbum: Decodable {
+        var mid: String?
+    }
+
+    private struct QQSinger: Decodable {
+        var name: String
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        songmid = try container.decode(String.self, forKey: .songmid)
+
+        if let singerString = try? container.decode(String.self, forKey: .singer) {
+            singer = singerString
+        } else if let singers = try? container.decode([QQSinger].self, forKey: .singer) {
+            singer = singers.map(\.name).joined(separator: "、")
+        } else {
+            singer = ""
+        }
+
+        let album = try? container.decode(QQAlbum.self, forKey: .album)
+        albumMid = album?.mid ?? ""
+    }
+}
+
+private struct QQSearchResponse: Decodable {
+    var req_0: QQSearchReq
+}
+
+private struct QQSearchReq: Decodable {
+    var data: QQSearchData
+}
+
+private struct QQSearchData: Decodable {
+    var body: QQSearchBody
+}
+
+private struct QQSearchBody: Decodable {
+    var song: QQSongList
+}
+
+private struct QQSongList: Decodable {
+    var list: [QQSong]
+}
+
+/// QQ Music lyrics + cover art. This is the DEFAULT lyrics provider.
+///
+/// Search uses QQ's own musicu search API (`u.y.qq.com/cgi-bin/musicu.fcg`)
+/// because the public Meting deployment does not implement Tencent search.
+/// Lyrics come from the Meting API (`server=tencent&type=lrc`), which does
+/// serve Tencent lyrics for a known song id, and the cover is QQ's album
+/// image (`y.gtimg.cn`).
+///
+/// If QQ Music has no match for a track (or its search is unreachable), the
+/// provider falls back to NetEase Cloud Music for that track, so Chinese
+/// lyrics still load instead of falling through to Genius (which has poor
+/// Chinese coverage). `providerCredit` always names the platform that
+/// actually supplied the lyrics.
+final class QQMusicLyricsRepository: LyricsRepository {
+    static let shared = QQMusicLyricsRepository()
+
+    private static let musicuURL = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
+    private let neteaseFallback = NetEaseLyricsRepository.shared
+    private let meting = MetingLyricsRepository(server: .tencent, providerCredit: "QQ音乐")
+
+    private init() {}
+
+    private func searchSongs(_ keyword: String) throws -> [QQSong] {
+        let body: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0],
+            "req_0": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": [
+                    "remoteplace": "txt.yqq.song",
+                    "searchid": UUID().uuidString,
+                    "query": keyword,
+                    "page_num": 1,
+                    "num_per_page": 5,
+                ] as [String: Any],
+            ] as [String: Any],
+        ]
+
+        let data = try meting.postJSON(to: Self.musicuURL, body: body)
+        do {
+            return try JSONDecoder().decode(QQSearchResponse.self, from: data)
+                .req_0.data.body.song.list
+        } catch {
+            let bodyText = String(data: data, encoding: .utf8) ?? "<non-utf8>"
+            writeDebugLog("[QQ音乐] Search decode error for '\(keyword)': \(error). Body: \(bodyText.prefix(300))")
+            throw LyricsError.decodingError
+        }
+    }
+
+    private func bestMatch(
+        songs: [QQSong],
+        title: String,
+        artist: String
+    ) -> QQSong? {
+        let strippedArtist = artist.strippedTrackTitle
+
+        let matchingByTitle = songs.filter {
+            $0.name.containsInsensitive(title) || title.containsInsensitive($0.name)
+        }
+        let matchingByBoth = matchingByTitle.filter {
+            $0.singer.containsInsensitive(strippedArtist)
+                || $0.singer.containsInsensitive(artist)
+        }
+
+        if !matchingByBoth.isEmpty { return matchingByBoth.first }
+        if !matchingByTitle.isEmpty { return matchingByTitle.first }
+        return nil
+    }
+
+    /// QQ album cover image for an album mid (300x300).
+    private func coverURL(forAlbumMid mid: String) -> String? {
+        guard !mid.isEmpty else { return nil }
+        return "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg"
+    }
+
+    private func qqLyrics(_ query: LyricsSearchQuery) throws -> LyricsDto {
+        let strippedTitle = query.title.strippedTrackTitle
+
+        let keywords = [
+            "\(strippedTitle) \(query.primaryArtist)",
+            strippedTitle,
+            query.primaryArtist,
+        ]
+
+        for keyword in keywords {
+            guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+
+            let songs: [QQSong]
+            do {
+                songs = try searchSongs(keyword)
+            } catch {
+                if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
+                throw LyricsError.noSuchSong
+            }
+
+            guard let song = bestMatch(songs: songs, title: strippedTitle, artist: query.primaryArtist) else {
+                continue
+            }
+
+            var components = URLComponents(string: MetingLyricsRepository.metingApiBase)!
+            components.queryItems = [
+                URLQueryItem(name: "server", value: "tencent"),
+                URLQueryItem(name: "type", value: "lrc"),
+                URLQueryItem(name: "id", value: song.songmid),
+            ]
+            guard let lrcURL = components.url else {
+                throw LyricsError.noSuchSong
+            }
+
+            let (lines, timeSynced) = meting.parseLRC(try meting.lyricsText(from: lrcURL))
+            guard !lines.isEmpty else {
+                throw LyricsError.noSuchSong
+            }
+
+            return LyricsDto(
+                lines: lines,
+                timeSynced: timeSynced,
+                romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+                providerCredit: "QQ音乐",
+                coverArtURL: coverURL(forAlbumMid: song.albumMid)
+            )
+        }
+
+        throw LyricsError.noSuchSong
+    }
+
+    func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
+        do {
+            return try qqLyrics(query)
+        } catch LyricsError.noSuchSong {
+            // QQ Music has no match (or its search is unreachable from this
+            // network) — fall back to NetEase for this track so Chinese
+            // lyrics still load instead of Genius, which has poor Chinese
+            // coverage. The credit names the platform that supplied them.
+            writeDebugLog("[QQ音乐] No QQ match for '\(query.title)' / '\(query.primaryArtist)', falling back to NetEase")
+            return try neteaseFallback.getLyrics(query, options: options)
+        }
+    }
+}
