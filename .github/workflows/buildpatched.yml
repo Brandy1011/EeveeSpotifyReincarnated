@@ -150,7 +150,12 @@ jobs:
                    --dylib packages/zxPluginsInject.dylib
 
       - name: Add Pixie download manager (Spotify 9.2.0 and 9.2.2)
-        if: ${{ inputs.ipa_url != '' }}
+        # QQ-Music fork: input IPA is a prebuilt EeveeSpotify IPA whose
+        # Spotify executable is already Pixie-patched (probe dependency
+        # already installed), so build_eevee_9192.py fails with
+        # "Probe dependency already installed". The probe dylib and the
+        # patched executable are already in the input IPA, so skip this step.
+        if: false
         run: |
           # The download manager lives in the SpotifyAudioProbe.dylib companion, which is only
           # built and bundled by NativeDownloads/tools/build_eevee_9192.py. Without this step the
