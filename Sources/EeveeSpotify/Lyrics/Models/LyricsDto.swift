@@ -6,6 +6,11 @@ struct LyricsDto {
     var romanization: LyricsRomanizationStatus
     var translation: LyricsTranslationDto?
     var providerCredit: String? = nil
+    /// Album cover URL from the lyrics provider (QQ Music / NetEase
+    /// `pic` field from the Meting search result). Carried through the
+    /// pipeline for the artwork hook; Spotify's lyrics-view artwork still
+    /// comes from Spotify's own track art in this version.
+    var coverArtURL: String? = nil
     
     func toSpotifyLyricsData(source: String) -> LyricsData {
         var lyricsData = LyricsData.with {
