@@ -136,7 +136,7 @@ class MetingLyricsRepository: LyricsRepository {
             URLQueryItem(name: "server", value: server.rawValue),
             URLQueryItem(name: "type", value: "search"),
             URLQueryItem(name: "id", value: keyword),
-            URLQueryItem(name: "limit", value: "5"),
+            URLQueryItem(name: "limit", value: "10"),
         ]
         guard let url = components.url else {
             throw LyricsError.decodingError
@@ -152,9 +152,13 @@ class MetingLyricsRepository: LyricsRepository {
         }
     }
 
-    /// Best match for the requested track. Title must match; artist breaks
-    /// ties. Returns nil when nothing matches the title, so the caller can
-    /// try the next query form instead of returning a wrong song's lyrics.
+    /// Best match for the requested track. BOTH title and artist must
+    /// match; a title-only match is rejected, because it returns a wrong
+    /// song's lyrics (e.g. a cover by another singer whose title merely
+    /// contains the requested title — 探故知 matched a 9-line plain-text
+    /// "lyric" from a different song). Returns nil when nothing matches
+    /// both, so the caller can try the next query form instead of
+    /// returning a wrong song's lyrics.
     func bestMatch(
         tracks: [MetingTrack],
         title: String,
@@ -171,7 +175,6 @@ class MetingLyricsRepository: LyricsRepository {
         }
 
         if !matchingByBoth.isEmpty { return matchingByBoth.first }
-        if !matchingByTitle.isEmpty { return matchingByTitle.first }
         return nil
     }
 
@@ -275,7 +278,7 @@ class MetingLyricsRepository: LyricsRepository {
         for keyword in keywords {
             guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
 
-            let tracks: [MetingTrack]
+            var tracks: [MetingTrack]
             do {
                 tracks = try searchTracks(keyword)
             } catch {
@@ -283,6 +286,19 @@ class MetingLyricsRepository: LyricsRepository {
                 // (mirrors LrclibLyricsRepository).
                 if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
                 throw LyricsError.noSuchSong
+            }
+
+            // The Meting search is flaky: it sometimes answers a query
+            // with an empty list and recovers a moment later. Retry once
+            // before moving on to the next query form.
+            if tracks.isEmpty {
+                Thread.sleep(forTimeInterval: 0.8)
+                do {
+                    tracks = try searchTracks(keyword)
+                } catch {
+                    if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
+                    throw LyricsError.noSuchSong
+                }
             }
 
             if let track = bestMatch(tracks: tracks, title: strippedTitle, artist: query.primaryArtist) {
@@ -399,7 +415,7 @@ final class QQMusicLyricsRepository: LyricsRepository {
                     "searchid": UUID().uuidString,
                     "query": keyword,
                     "page_num": 1,
-                    "num_per_page": 5,
+                    "num_per_page": 10,
                 ] as [String: Any],
             ] as [String: Any],
         ]
@@ -415,6 +431,12 @@ final class QQMusicLyricsRepository: LyricsRepository {
         }
     }
 
+    /// Best match for the requested track. BOTH title and artist must
+    /// match; a title-only match is rejected, because it returns a wrong
+    /// song's lyrics (a cover by another singer whose title merely
+    /// contains the requested title). Returns nil when nothing matches
+    /// both, so the caller can try the next query form instead of
+    /// returning a wrong song's lyrics.
     private func bestMatch(
         songs: [QQSong],
         title: String,
@@ -431,7 +453,6 @@ final class QQMusicLyricsRepository: LyricsRepository {
         }
 
         if !matchingByBoth.isEmpty { return matchingByBoth.first }
-        if !matchingByTitle.isEmpty { return matchingByTitle.first }
         return nil
     }
 
@@ -453,12 +474,24 @@ final class QQMusicLyricsRepository: LyricsRepository {
         for keyword in keywords {
             guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
 
-            let songs: [QQSong]
+            var songs: [QQSong]
             do {
                 songs = try searchSongs(keyword)
             } catch {
                 if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
                 throw LyricsError.noSuchSong
+            }
+
+            // QQ's search sometimes answers with an empty list and
+            // recovers a moment later. Retry once before moving on.
+            if songs.isEmpty {
+                Thread.sleep(forTimeInterval: 0.8)
+                do {
+                    songs = try searchSongs(keyword)
+                } catch {
+                    if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
+                    throw LyricsError.noSuchSong
+                }
             }
 
             guard let song = bestMatch(songs: songs, title: strippedTitle, artist: query.primaryArtist) else {
