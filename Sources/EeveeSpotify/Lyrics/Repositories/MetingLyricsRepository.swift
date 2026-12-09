@@ -1,5 +1,14 @@
 import Foundation
 
+/// Normalize Chinese text for lyrics matching: convert Traditional to
+/// Simplified, so a Traditional query (e.g. 蘭亭序 / 周杰倫 from Spotify)
+/// matches Simplified results (e.g. 兰亭序 / 周杰伦 from NetEase/QQ).
+/// Falls back to the original string when the transform is unavailable.
+private func normalizedForMatch(_ s: String) -> String {
+    let simplified = s.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? s
+    return simplified.lowercased()
+}
+
 // MARK: - Meting API (NetEase / KuGou / Kuwo ...)
 
 /// One search result from the Meting API (`type=search`).
@@ -165,13 +174,19 @@ class MetingLyricsRepository: LyricsRepository {
         artist: String
     ) -> MetingTrack? {
         let strippedArtist = artist.strippedTrackTitle
+        // Normalize Traditional/Simplified so a Traditional query matches
+        // Simplified results (and vice versa), e.g. 蘭亭序 vs 兰亭序.
+        let normTitle = normalizedForMatch(title)
+        let normArtist = normalizedForMatch(strippedArtist)
+        let normArtistFull = normalizedForMatch(artist)
 
         let matchingByTitle = tracks.filter {
-            $0.name.containsInsensitive(title) || title.containsInsensitive($0.name)
+            normalizedForMatch($0.name).containsInsensitive(normTitle)
+                || normTitle.containsInsensitive(normalizedForMatch($0.name))
         }
         let matchingByBoth = matchingByTitle.filter {
-            $0.artist.containsInsensitive(strippedArtist)
-                || $0.artist.containsInsensitive(artist)
+            normalizedForMatch($0.artist).containsInsensitive(normArtist)
+                || normalizedForMatch($0.artist).containsInsensitive(normArtistFull)
         }
 
         if !matchingByBoth.isEmpty { return matchingByBoth.first }
@@ -443,13 +458,19 @@ final class QQMusicLyricsRepository: LyricsRepository {
         artist: String
     ) -> QQSong? {
         let strippedArtist = artist.strippedTrackTitle
+        // Normalize Traditional/Simplified so a Traditional query matches
+        // Simplified results (and vice versa), e.g. 蘭亭序 vs 兰亭序.
+        let normTitle = normalizedForMatch(title)
+        let normArtist = normalizedForMatch(strippedArtist)
+        let normArtistFull = normalizedForMatch(artist)
 
         let matchingByTitle = songs.filter {
-            $0.name.containsInsensitive(title) || title.containsInsensitive($0.name)
+            normalizedForMatch($0.name).containsInsensitive(normTitle)
+                || normTitle.containsInsensitive(normalizedForMatch($0.name))
         }
         let matchingByBoth = matchingByTitle.filter {
-            $0.singer.containsInsensitive(strippedArtist)
-                || $0.singer.containsInsensitive(artist)
+            normalizedForMatch($0.singer).containsInsensitive(normArtist)
+                || normalizedForMatch($0.singer).containsInsensitive(normArtistFull)
         }
 
         if !matchingByBoth.isEmpty { return matchingByBoth.first }
@@ -534,7 +555,14 @@ final class QQMusicLyricsRepository: LyricsRepository {
             // lyrics still load instead of Genius, which has poor Chinese
             // coverage. The credit names the platform that supplied them.
             writeDebugLog("[QQ音乐] No QQ match for '\(query.title)' / '\(query.primaryArtist)', falling back to NetEase")
-            return try neteaseFallback.getLyrics(query, options: options)
+            do {
+                return try neteaseFallback.getLyrics(query, options: options)
+            } catch LyricsError.noSuchSong {
+                // NetEase also has no match — try LRCLIB, which has good
+                // coverage of Chinese songs (synced where available).
+                writeDebugLog("[QQ音乐] NetEase also has no match for '\(query.title)' / '\(query.primaryArtist)', falling back to LRCLIB")
+                return try LrclibLyricsRepository.shared.getLyrics(query, options: options)
+            }
         }
     }
 }
