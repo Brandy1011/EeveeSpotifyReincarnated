@@ -123,6 +123,13 @@ func savedOfflineLyricsEntry(trackId: String, allowOtherProvider: Bool) -> Offli
     guard source.isReplacingLyrics else { return nil }
     let store = OfflineLyricsStore.shared
     if let entry = store.entry(trackId: trackId, source: source.rawValue, options: UserDefaults.lyricsOptions) {
+        // A cached answer saved as romanized (pinyin) while romanization was
+        // on must not be served after the user turns romanization off —
+        // otherwise the pinyin sticks even though the setting is off.
+        // Skip it so the lyrics re-fetch as Chinese characters.
+        if entry.romanized && !UserDefaults.lyricsOptions.romanization {
+            return allowOtherProvider ? otherProviderLyricsEntry(trackId: trackId, source: source) : nil
+        }
         return entry
     }
     return allowOtherProvider ? otherProviderLyricsEntry(trackId: trackId, source: source) : nil
