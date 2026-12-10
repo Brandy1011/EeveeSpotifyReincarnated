@@ -36,6 +36,9 @@ enum MetingServer: String {
     /// (see `QQMusicLyricsRepository`); this enum case is kept for the
     /// lyrics/cover fetch only.
     case tencent
+    /// Kugou Music (kugou). Search and lyrics go through the Meting API,
+    /// like NetEase.
+    case kugou
 }
 
 /// Lyrics (and cover art) through the public Meting API
@@ -187,6 +190,14 @@ class MetingLyricsRepository: LyricsRepository {
         }
 
         if !matchingByBoth.isEmpty { return matchingByBoth.first }
+        // Swapped: the result's name is the artist and its artist is the title.
+        let matchingSwapped = matchingByTitle.filter {
+            (normalizedForMatch($0.name).containsInsensitive(normArtist)
+                || normArtist.containsInsensitive(normalizedForMatch($0.name)))
+                && (normalizedForMatch($0.artist).containsInsensitive(normTitle)
+                || normTitle.containsInsensitive(normalizedForMatch($0.artist)))
+        }
+        if !matchingSwapped.isEmpty { return matchingSwapped.first }
         return nil
     }
 
@@ -274,6 +285,54 @@ class MetingLyricsRepository: LyricsRepository {
         )
     }
 
+    /// Lyrics for a known Meting track id (used by the manual match
+    /// override). Fetches the LRC directly, no search. `id` may be a plain
+    /// track id or a full lyrics URL (the `lrc` field from a search result).
+    func lyricsForTrackId(_ id: String) throws -> LyricsDto {
+        let lrcURL: URL?
+        if id.hasPrefix("http"), let direct = URL(string: id) {
+            lrcURL = direct
+        } else {
+            var components = URLComponents(string: Self.metingApiBase)!
+            components.queryItems = [
+                URLQueryItem(name: "server", value: server.rawValue),
+                URLQueryItem(name: "type", value: "lrc"),
+                URLQueryItem(name: "id", value: id),
+            ]
+            lrcURL = components.url
+        }
+        guard let lrcURL = lrcURL else {
+            throw LyricsError.noSuchSong
+        }
+        let (lines, timeSynced) = parseLRC(try lyricsText(from: lrcURL))
+        guard !lines.isEmpty else {
+            throw LyricsError.noSuchSong
+        }
+        return LyricsDto(
+            lines: lines,
+            timeSynced: timeSynced,
+            romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+            providerCredit: providerCredit,
+            coverArtURL: nil
+        )
+    }
+
+    /// Search candidates for the manual match UI. Meting LRC is
+    /// line-timed only, so hasWordTiming is false here.
+    func searchCandidates(keyword: String) throws -> [ManualMatchCandidate] {
+        let tracks = try searchTracks(keyword)
+        return tracks.compactMap { track in
+            guard let lrc = track.lrc, !lrc.isEmpty else { return nil }
+            return ManualMatchCandidate(
+                provider: server == .netease ? .netease : .kugou,
+                providerTrackId: lrc,
+                title: track.name,
+                artist: track.artist,
+                hasWordTiming: false
+            )
+        }
+    }
+
     func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
         let strippedTitle = query.title.strippedTrackTitle
 
@@ -330,6 +389,27 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
 
     private init() {
         super.init(server: .netease, providerCredit: "网易云音乐")
+    }
+
+    /// NetEase has no match — fall back to Kugou, the last provider in the
+    /// fixed chain (Qishui -> QQ -> NetEase -> Kugou).
+    override func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
+        do {
+            return try super.getLyrics(query, options: options)
+        } catch LyricsError.noSuchSong {
+            writeDebugLog("[网易云音乐] No NetEase match for '\(query.title)' / '\(query.primaryArtist)', falling back to 酷狗音乐")
+            return try KugouLyricsRepository.shared.getLyrics(query, options: options)
+        }
+    }
+}
+
+/// Kugou Music lyrics + cover art (via the Meting API, `server=kugou`).
+/// The last provider in the fixed chain; a miss here is a miss overall.
+final class KugouLyricsRepository: MetingLyricsRepository {
+    static let shared = KugouLyricsRepository()
+
+    private init() {
+        super.init(server: .kugou, providerCredit: "酷狗音乐")
     }
 }
 
@@ -470,6 +550,14 @@ final class QQMusicLyricsRepository: LyricsRepository {
         }
 
         if !matchingByBoth.isEmpty { return matchingByBoth.first }
+        // Swapped: the result's name is the artist and its singer is the title.
+        let matchingSwapped = matchingByTitle.filter {
+            (normalizedForMatch($0.name).containsInsensitive(normArtist)
+                || normArtist.containsInsensitive(normalizedForMatch($0.name)))
+                && (normalizedForMatch($0.singer).containsInsensitive(normTitle)
+                || normTitle.containsInsensitive(normalizedForMatch($0.singer)))
+        }
+        if !matchingSwapped.isEmpty { return matchingSwapped.first }
         return nil
     }
 
@@ -477,6 +565,46 @@ final class QQMusicLyricsRepository: LyricsRepository {
     private func coverURL(forAlbumMid mid: String) -> String? {
         guard !mid.isEmpty else { return nil }
         return "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg"
+    }
+
+    /// Lyrics for a known QQ songmid (used by the manual match override).
+    /// Fetches the LRC via Meting directly, no search.
+    func lyricsForSongmid(_ songmid: String) throws -> LyricsDto {
+        var components = URLComponents(string: MetingLyricsRepository.metingApiBase)!
+        components.queryItems = [
+            URLQueryItem(name: "server", value: "tencent"),
+            URLQueryItem(name: "type", value: "lrc"),
+            URLQueryItem(name: "id", value: songmid),
+        ]
+        guard let lrcURL = components.url else {
+            throw LyricsError.noSuchSong
+        }
+        let (lines, timeSynced) = meting.parseLRC(try meting.lyricsText(from: lrcURL))
+        guard !lines.isEmpty else {
+            throw LyricsError.noSuchSong
+        }
+        return LyricsDto(
+            lines: lines,
+            timeSynced: timeSynced,
+            romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+            providerCredit: "QQ音乐",
+            coverArtURL: nil
+        )
+    }
+
+    /// Search candidates for the manual match UI. Meting LRC is
+    /// line-timed only, so hasWordTiming is false here.
+    func searchCandidates(keyword: String) throws -> [ManualMatchCandidate] {
+        let songs = try searchSongs(keyword)
+        return songs.map { song in
+            ManualMatchCandidate(
+                provider: .qqmusic,
+                providerTrackId: song.songmid,
+                title: song.name,
+                artist: song.singer,
+                hasWordTiming: false
+            )
+        }
     }
 
     private func qqLyrics(_ query: LyricsSearchQuery) throws -> LyricsDto {
