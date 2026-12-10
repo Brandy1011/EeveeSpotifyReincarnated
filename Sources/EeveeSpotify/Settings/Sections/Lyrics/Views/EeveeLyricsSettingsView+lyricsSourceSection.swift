@@ -5,6 +5,9 @@ extension EeveeLyricsSettingsView {
         var text = "lyrics_source_description".localized
 
         text.append("\n\n")
+        text.append("qishui_description".localized)
+
+        text.append("\n\n")
         text.append("qqmusic_description".localized)
 
         text.append("\n\n")
