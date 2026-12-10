@@ -39,11 +39,7 @@ true_shuffle_dec = "Blocks Spotify's free-tier Smart Shuffle from mixing recomme
 
 do_not_replace_lyrics = "Do Not Replace Lyrics";
 lyrics_source = "Lyrics Source";
-lyrics_source_description = "You can select the lyrics source you prefer.
-
-Genius: Offers the best quality lyrics, provides the most songs, and updates lyrics the fastest. Does not and will never be time-synced.
-
-LRCLIB: The most open service, offering time-synced lyrics. However, it lacks lyrics for many songs.";
+lyrics_source_description = "Lyrics are matched automatically in a fixed order: Qishui → QQ Music → NetEase → Kugou.";
 lyrics_additional_info = "If EeveeSpotify is unable to find a song or process the lyrics, you'll see a \"Couldn't load the lyrics for this song\" message. The lyrics might be wrong for some songs when using Genius due to how the tweak searches songs. I've made it work in most cases.";
 spicylyrics_description = "SpicyLyrics provides word-by-word karaoke lyrics. A built-in key is used by default. If you want to use your own key, go to Spicy ESR template, then press the Sign in button. After you sign in, agree to the ToS of Spicy and press Add ESR to my account. After it's added, copy the generated key, paste it into the Eevee lyrics section, then go back to Spicy and click I have stored it. Go to the apps page.";
 petitlyrics_description = "PetitLyrics: Offers plenty of time-synced Japanese and some international lyrics.";
