@@ -79,4 +79,17 @@ final class KaraokeHostingController<Content: View>: UIHostingController<Content
     }
 
     override var shouldAutorotate: Bool { true }
+
+    /// The hosting view must track the new orientation size on rotation.
+    /// Without this the SwiftUI GeometryReader keeps the pre-rotation size,
+    /// so the lyrics render at half width in portrait and half height in
+    /// landscape (the view frame stays portrait-sized while the screen is
+    /// landscape, and vice versa).
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { _ in
+            self.view.setNeedsLayout()
+            self.view.layoutIfNeeded()
+        })
+    }
 }
