@@ -3,17 +3,12 @@ import SwiftUI
 struct EeveeLyricsSettingsView: View {
     @StateObject var viewModel = EeveeLyricsSettingsViewModel()
     @State private var karaokeOptions: KaraokeOptions = UserDefaults.karaokeOptions
-    @State var spicyLyricsApiKey: String = UserDefaults.spicyLyricsApiKey
 
     var body: some View {
         List {
             lyricsSourceSection()
 
             if viewModel.lyricsSource != .notReplaced {
-                if viewModel.lyricsSource != .genius {
-                    geniusFallbackSection()
-                }
-                
                 hideOnErrorSection()
                 romanizedLyricsSection()
                 
@@ -28,7 +23,6 @@ struct EeveeLyricsSettingsView: View {
         .eeveeSettingsStyle()
         .animation(.default, value: viewModel.animationValues)
         .onChange(of: karaokeOptions) { UserDefaults.karaokeOptions = $0 }
-        .onChange(of: spicyLyricsApiKey) { UserDefaults.spicyLyricsApiKey = $0 }
     }
 
     @ViewBuilder private func karaokeAppearanceSection() -> some View {
@@ -64,25 +58,6 @@ struct EeveeLyricsSettingsView: View {
             Text("karaoke_section".localized)
         } footer: {
             Text("karaoke_section_footer".localized)
-        }
-    }
-    
-    @ViewBuilder private func geniusFallbackSection() -> some View {
-        Section {
-            Toggle(
-                "genius_fallback".localized,
-                isOn: $viewModel.lyricsOptions.geniusFallback
-            )
-            
-            if viewModel.lyricsOptions.geniusFallback {
-                Toggle(
-                    "show_fallback_reasons".localized,
-                    isOn: $viewModel.lyricsOptions.showFallbackReasons
-                )
-            }
-        } footer: {
-            Text("genius_fallback_description"
-                .localizeWithFormat(viewModel.lyricsSource.description))
         }
     }
     
