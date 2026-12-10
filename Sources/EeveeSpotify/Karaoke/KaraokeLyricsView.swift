@@ -4,6 +4,13 @@ import SwiftUI
 struct KaraokeLyricsView: View {
     var onDismiss: () -> Void
     @StateObject private var model: KaraokeLyricsViewModel
+    // Bumped on device rotation to force the whole view (and its
+    // GeometryReader) to be recreated with the new orientation size.
+    // viewWillTransition + setNeedsLayout alone does NOT reach the
+    // SwiftUI layout — the GeometryReader keeps the pre-rotation size,
+    // so portrait stays landscape-sized (lyrics on the right, cut off)
+    // even after the build #14 fix.
+    @State private var rotationKey = 0
     private let options = UserDefaults.karaokeOptions
 
     init(trackId: String?, lyrics: KaraokeLyricsDto, onDismiss: @escaping () -> Void) {
@@ -27,7 +34,19 @@ struct KaraokeLyricsView: View {
                 closeButton
             }
         }
+        .id(rotationKey)
         .preferredColorScheme(.dark)
+        .onAppear {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            rotationKey += 1
+            // Re-check after the rotation animation settles, in case the
+            // first re-render still read the pre-rotation size.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                rotationKey += 1
+            }
+        }
     }
 
     private func content(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout], screenWidth: CGFloat) -> some View {
