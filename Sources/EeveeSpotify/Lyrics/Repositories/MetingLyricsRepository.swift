@@ -550,6 +550,7 @@ final class QQMusicLyricsRepository: LyricsRepository {
             // network) — fall back to NetEase for this track so Chinese
             // lyrics still load. The credit names the platform that supplied them.
             writeDebugLog("[QQ音乐] No QQ match for '\(query.title)' / '\(query.primaryArtist)', falling back to NetEase")
-                return try neteaseFallback.getLyrics(query, options: options)
+            return try neteaseFallback.getLyrics(query, options: options)
     }
+}
 }
