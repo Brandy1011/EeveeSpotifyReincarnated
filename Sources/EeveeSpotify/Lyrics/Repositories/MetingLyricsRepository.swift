@@ -10,6 +10,20 @@ func normalizedForMatch(_ s: String) -> String {
     return simplified.lowercased()
 }
 
+/// Brandy's own lyrics server (Seoul Lightsail, public IP 3.39.224.150).
+/// NetEase API on :3000, QQ API on :3300. QQ and NetEase call these
+/// instead of the public Meting API / QQ musicu, so QQ search uses the
+/// fixed endpoint (the old c.y.qq.com search is dead) and NetEase no
+/// longer depends on the public Meting deployment. Kugou stays on Meting.
+///
+/// NOTE: these are plain HTTP. The repackaged Spotify Info.plist must set
+/// NSAllowsArbitraryLoads=true, otherwise App Transport Security blocks
+/// these calls (Spotify ships NSAllowsArbitraryLoads=false).
+enum SeoulLyricsServer {
+    static let neteaseBase = "http://3.39.224.150:3000"
+    static let qqBase = "http://3.39.224.150:3300"
+}
+
 // MARK: - Meting API (NetEase / KuGou / Kuwo ...)
 
 /// One search result from the Meting API (`type=search`).
@@ -381,9 +395,56 @@ class MetingLyricsRepository: LyricsRepository {
     }
 }
 
-/// NetEase Cloud Music lyrics + cover art (via the Meting API,
-/// `server=netease`). Verified end to end: search, time-synced LRC and
-/// cover URL all return for Chinese songs.
+/// One song from the Seoul NetEase API search (`GET /search`).
+private struct SeoulNetEaseSong: Decodable {
+    var name: String
+    var id: Int
+    var artists: [SeoulNetEaseArtist]
+
+    private struct SeoulNetEaseArtist: Decodable {
+        var name: String
+    }
+
+    var artistNames: String {
+        artists.map(\.name).joined(separator: "、")
+    }
+}
+
+private struct SeoulNetEaseSearchResponse: Decodable {
+    var result: SeoulNetEaseSearchResult
+}
+
+private struct SeoulNetEaseSearchResult: Decodable {
+    var songs: [SeoulNetEaseSong]
+}
+
+/// Seoul NetEase API lyric response (`GET /lyric?id=...`).
+/// `lrc` is absent when the track has no lyrics.
+private struct SeoulNetEaseLyricResponse: Decodable {
+    var lrc: SeoulNetEaseLrc?
+}
+
+private struct SeoulNetEaseLrc: Decodable {
+    var lyric: String
+}
+
+/// Seoul NetEase API song detail (`GET /song/detail?ids=...`), used for
+/// the album cover (`al.picUrl`).
+private struct SeoulNetEaseDetailResponse: Decodable {
+    var songs: [SeoulNetEaseDetailSong]
+}
+
+private struct SeoulNetEaseDetailSong: Decodable {
+    var al: SeoulNetEaseAlbum?
+}
+
+private struct SeoulNetEaseAlbum: Decodable {
+    var picUrl: String?
+}
+
+/// NetEase Cloud Music lyrics + cover art via Brandy's own lyrics server
+/// (Seoul, `SeoulLyricsServer.neteaseBase`), instead of the public Meting
+/// API (`server=netease`).
 final class NetEaseLyricsRepository: MetingLyricsRepository {
     static let shared = NetEaseLyricsRepository()
 
@@ -391,11 +452,195 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
         super.init(server: .netease, providerCredit: "网易云音乐")
     }
 
+    /// Search via the Seoul NetEase API (`GET /search?keywords=...`).
+    private func searchSongs(_ keyword: String) throws -> [SeoulNetEaseSong] {
+        var components = URLComponents(string: SeoulLyricsServer.neteaseBase + "/search")!
+        components.queryItems = [
+            URLQueryItem(name: "keywords", value: keyword),
+            URLQueryItem(name: "limit", value: "10"),
+        ]
+        guard let url = components.url else {
+            throw LyricsError.decodingError
+        }
+
+        let data = try fetchData(from: url)
+        do {
+            return try JSONDecoder().decode(SeoulNetEaseSearchResponse.self, from: data)
+                .result.songs
+        } catch {
+            let bodyText = String(data: data, encoding: .utf8) ?? "<non-utf8>"
+            writeDebugLog("[网易云音乐] Search decode error for '\(keyword)': \(error). Body: \(bodyText.prefix(300))")
+            throw LyricsError.decodingError
+        }
+    }
+
+    /// Best match for the requested track. BOTH title and artist must
+    /// match; a title-only match is rejected. Mirrors Meting's bestMatch.
+    private func bestMatch(
+        songs: [SeoulNetEaseSong],
+        title: String,
+        artist: String
+    ) -> SeoulNetEaseSong? {
+        let strippedArtist = artist.strippedTrackTitle
+        let normTitle = normalizedForMatch(title)
+        let normArtist = normalizedForMatch(strippedArtist)
+        let normArtistFull = normalizedForMatch(artist)
+
+        let matchingByTitle = songs.filter {
+            normalizedForMatch($0.name).containsInsensitive(normTitle)
+                || normTitle.containsInsensitive(normalizedForMatch($0.name))
+        }
+        let matchingByBoth = matchingByTitle.filter {
+            normalizedForMatch($0.artistNames).containsInsensitive(normArtist)
+                || normalizedForMatch($0.artistNames).containsInsensitive(normArtistFull)
+        }
+
+        if !matchingByBoth.isEmpty { return matchingByBoth.first }
+        let matchingSwapped = matchingByTitle.filter {
+            (normalizedForMatch($0.name).containsInsensitive(normArtist)
+                || normArtist.containsInsensitive(normalizedForMatch($0.name)))
+                && (normalizedForMatch($0.artistNames).containsInsensitive(normTitle)
+                || normTitle.containsInsensitive(normalizedForMatch($0.artistNames)))
+        }
+        if !matchingSwapped.isEmpty { return matchingSwapped.first }
+        return nil
+    }
+
+    /// LRC text for a NetEase song id via the Seoul NetEase API
+    /// (`GET /lyric?id=...`). Throws noSuchSong when there is no lyric.
+    private func seoulNetEaseLyricsText(songId: Int) throws -> String {
+        var components = URLComponents(string: SeoulLyricsServer.neteaseBase + "/lyric")!
+        components.queryItems = [URLQueryItem(name: "id", value: String(songId))]
+        guard let url = components.url else {
+            throw LyricsError.decodingError
+        }
+
+        let data = try fetchData(from: url)
+        let response = try JSONDecoder().decode(SeoulNetEaseLyricResponse.self, from: data)
+        guard let lyric = response.lrc?.lyric, !lyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LyricsError.noSuchSong
+        }
+        return lyric
+    }
+
+    /// Album cover URL for a NetEase song id via the Seoul NetEase API
+    /// (`GET /song/detail?ids=...`). Best effort: nil when it fails.
+    private func seoulNetEaseCoverURL(songId: Int) -> String? {
+        var components = URLComponents(string: SeoulLyricsServer.neteaseBase + "/song/detail")!
+        components.queryItems = [URLQueryItem(name: "ids", value: String(songId))]
+        guard let url = components.url,
+              let data = try? fetchData(from: url),
+              let response = try? JSONDecoder().decode(SeoulNetEaseDetailResponse.self, from: data) else {
+            return nil
+        }
+        return response.songs.first?.al?.picUrl
+    }
+
+    /// Lyrics for one matched Seoul NetEase song.
+    private func lyrics(for song: SeoulNetEaseSong) throws -> LyricsDto {
+        let (lines, timeSynced) = parseLRC(try seoulNetEaseLyricsText(songId: song.id))
+        guard !lines.isEmpty else {
+            throw LyricsError.noSuchSong
+        }
+
+        return LyricsDto(
+            lines: lines,
+            timeSynced: timeSynced,
+            romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+            providerCredit: "网易云音乐",
+            coverArtURL: seoulNetEaseCoverURL(songId: song.id)
+        )
+    }
+
+    /// Search candidates for the manual match UI. The candidate id is the
+    /// NetEase song id; `lyricsForTrackId` below resolves it via Seoul.
+    /// Line-timed only, so hasWordTiming is false here.
+    override func searchCandidates(keyword: String) throws -> [ManualMatchCandidate] {
+        let songs = try searchSongs(keyword)
+        return songs.map { song in
+            ManualMatchCandidate(
+                provider: .netease,
+                providerTrackId: String(song.id),
+                title: song.name,
+                artist: song.artistNames,
+                hasWordTiming: false
+            )
+        }
+    }
+
+    /// Lyrics for a known NetEase song id (used by the manual match
+    /// override). The id is the NetEase song id from `searchCandidates`.
+    override func lyricsForTrackId(_ id: String) throws -> LyricsDto {
+        guard let songId = Int(id) else {
+            throw LyricsError.noSuchSong
+        }
+        var components = URLComponents(string: SeoulLyricsServer.neteaseBase + "/song/detail")!
+        components.queryItems = [URLQueryItem(name: "ids", value: String(songId))]
+        guard let url = components.url,
+              let data = try? fetchData(from: url),
+              let response = try? JSONDecoder().decode(SeoulNetEaseDetailResponse.self, from: data),
+              response.songs.first != nil else {
+            throw LyricsError.noSuchSong
+        }
+        let (lines, timeSynced) = parseLRC(try seoulNetEaseLyricsText(songId: songId))
+        guard !lines.isEmpty else {
+            throw LyricsError.noSuchSong
+        }
+        return LyricsDto(
+            lines: lines,
+            timeSynced: timeSynced,
+            romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+            providerCredit: "网易云音乐",
+            coverArtURL: response.songs.first?.al?.picUrl
+        )
+    }
+
+    /// Seoul search + match + lyric. Throws noSuchSong on a miss.
+    private func seoulGetLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
+        let strippedTitle = query.title.strippedTrackTitle
+
+        let keywords = [
+            "\(strippedTitle) \(query.primaryArtist)",
+            strippedTitle,
+            query.primaryArtist,
+        ]
+
+        for keyword in keywords {
+            guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+
+            var songs: [SeoulNetEaseSong]
+            do {
+                songs = try searchSongs(keyword)
+            } catch {
+                if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
+                throw LyricsError.noSuchSong
+            }
+
+            if songs.isEmpty {
+                Thread.sleep(forTimeInterval: 0.8)
+                do {
+                    songs = try searchSongs(keyword)
+                } catch {
+                    if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
+                    throw LyricsError.noSuchSong
+                }
+            }
+
+            guard let song = bestMatch(songs: songs, title: strippedTitle, artist: query.primaryArtist) else {
+                continue
+            }
+
+            return try lyrics(for: song)
+        }
+
+        throw LyricsError.noSuchSong
+    }
+
     /// NetEase has no match — fall back to Kugou, the last provider in the
     /// fixed chain (Qishui -> QQ -> NetEase -> Kugou).
     override func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
         do {
-            return try super.getLyrics(query, options: options)
+            return try seoulGetLyrics(query, options: options)
         } catch LyricsError.noSuchSong {
             writeDebugLog("[网易云音乐] No NetEase match for '\(query.title)' / '\(query.primaryArtist)', falling back to 酷狗音乐")
             return try KugouLyricsRepository.shared.getLyrics(query, options: options)
@@ -413,11 +658,13 @@ final class KugouLyricsRepository: MetingLyricsRepository {
     }
 }
 
-// MARK: - QQ Music (musicu search + Meting lyrics)
+// MARK: - QQ Music (Seoul lyrics server)
 
-/// One song from QQ's musicu search response. `singer` is a plain string
-/// in the desktop search response, but an array of singer objects in some
-/// variants, so both shapes are accepted.
+/// One song from QQ search. Decodes the Seoul QQ API shape
+/// (`songname` / `songmid` / `singer` array / `albummid`); the musicu
+/// shape (`name` / `album.mid`) is still accepted as a fallback.
+/// `singer` is a plain string in the desktop search response, but an
+/// array of singer objects in some variants, so both shapes are accepted.
 private struct QQSong: Decodable {
     var name: String
     var songmid: String
@@ -426,6 +673,8 @@ private struct QQSong: Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case name, songmid, singer, album
+        // Seoul QQ API shape: flat fields instead of the musicu shape.
+        case songname, albummid
     }
 
     private struct QQAlbum: Decodable {
@@ -438,7 +687,12 @@ private struct QQSong: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        name = try container.decode(String.self, forKey: .name)
+        // musicu shape uses `name`; the Seoul QQ API uses `songname`.
+        if let musicuName = try? container.decode(String.self, forKey: .name) {
+            name = musicuName
+        } else {
+            name = try container.decode(String.self, forKey: .songname)
+        }
         songmid = try container.decode(String.self, forKey: .songmid)
 
         if let singerString = try? container.decode(String.self, forKey: .singer) {
@@ -449,77 +703,103 @@ private struct QQSong: Decodable {
             singer = ""
         }
 
-        let album = try? container.decode(QQAlbum.self, forKey: .album)
-        albumMid = album?.mid ?? ""
+        // musicu shape nests the mid under `album.mid`; the Seoul QQ API
+        // puts `albummid` flat on the song.
+        if let album = try? container.decode(QQAlbum.self, forKey: .album), let mid = album.mid {
+            albumMid = mid
+        } else {
+            albumMid = (try? container.decode(String.self, forKey: .albummid)) ?? ""
+        }
     }
 }
 
-private struct QQSearchResponse: Decodable {
-    var req_0: QQSearchReq
+/// Seoul QQ API search response (`GET /search?key=...&pageSize=N`).
+/// `result` is 100 on success; anything else means the search failed.
+private struct SeoulQQSearchResponse: Decodable {
+    var result: Int
+    var data: SeoulQQSearchData
 }
 
-private struct QQSearchReq: Decodable {
-    var data: QQSearchData
-}
-
-private struct QQSearchData: Decodable {
-    var body: QQSearchBody
-}
-
-private struct QQSearchBody: Decodable {
-    var song: QQSongList
-}
-
-private struct QQSongList: Decodable {
+private struct SeoulQQSearchData: Decodable {
     var list: [QQSong]
+}
+
+/// Seoul QQ API lyric response (`GET /lyric?songmid=...`).
+/// `data.lyric` is the full LRC text.
+private struct SeoulQQLyricResponse: Decodable {
+    var result: Int
+    var data: SeoulQQLyricData
+}
+
+private struct SeoulQQLyricData: Decodable {
+    var lyric: String
 }
 
 /// QQ Music lyrics + cover art. This is the DEFAULT lyrics provider.
 ///
-/// Search uses QQ's own musicu search API (`u.y.qq.com/cgi-bin/musicu.fcg`)
-/// because the public Meting deployment does not implement Tencent search.
-/// Lyrics come from the Meting API (`server=tencent&type=lrc`), which does
-/// serve Tencent lyrics for a known song id, and the cover is QQ's album
-/// image (`y.gtimg.cn`).
+/// Search and lyrics go through Brandy's own lyrics server (Seoul,
+/// `SeoulLyricsServer.qqBase`), whose search uses QQ's fixed endpoint
+/// (`shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp`) — the old QQ search
+/// endpoint is dead, and the public Meting deployment does not implement
+/// Tencent search. The cover is QQ's album image (`y.gtimg.cn`).
 ///
-/// If QQ Music has no match for a track (or its search is unreachable), the
-/// provider falls back to NetEase Cloud Music for that track, so Chinese
-/// lyrics still load. `providerCredit` always names the platform that
-/// actually supplied the lyrics.
+/// If QQ Music has no match for a track (or the server is unreachable),
+/// the provider falls back to NetEase Cloud Music for that track, so
+/// Chinese lyrics still load. `providerCredit` always names the platform
+/// that actually supplied the lyrics.
 final class QQMusicLyricsRepository: LyricsRepository {
     static let shared = QQMusicLyricsRepository()
 
-    private static let musicuURL = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
     private let neteaseFallback = NetEaseLyricsRepository.shared
     private let meting = MetingLyricsRepository(server: .tencent, providerCredit: "QQ音乐")
 
     private init() {}
 
+    /// Search via the Seoul QQ API (`GET /search?key=...&pageSize=10`).
+    /// A non-100 `result` means the search itself failed, which is
+    /// treated as no match so the chain falls through to NetEase.
     private func searchSongs(_ keyword: String) throws -> [QQSong] {
-        let body: [String: Any] = [
-            "comm": ["ct": 24, "cv": 0],
-            "req_0": [
-                "module": "music.search.SearchCgiService",
-                "method": "DoSearchForQQMusicDesktop",
-                "param": [
-                    "remoteplace": "txt.yqq.song",
-                    "searchid": UUID().uuidString,
-                    "query": keyword,
-                    "page_num": 1,
-                    "num_per_page": 10,
-                ] as [String: Any],
-            ] as [String: Any],
+        var components = URLComponents(string: SeoulLyricsServer.qqBase + "/search")!
+        components.queryItems = [
+            URLQueryItem(name: "key", value: keyword),
+            URLQueryItem(name: "pageSize", value: "10"),
         ]
+        guard let url = components.url else {
+            throw LyricsError.decodingError
+        }
 
-        let data = try meting.postJSON(to: Self.musicuURL, body: body)
+        let data = try meting.fetchData(from: url)
         do {
-            return try JSONDecoder().decode(QQSearchResponse.self, from: data)
-                .req_0.data.body.song.list
+            let response = try JSONDecoder().decode(SeoulQQSearchResponse.self, from: data)
+            guard response.result == 100 else {
+                writeDebugLog("[QQ音乐] Seoul search result=\(response.result) for '\(keyword)'")
+                throw LyricsError.noSuchSong
+            }
+            return response.data.list
+        } catch let error as LyricsError {
+            throw error
         } catch {
             let bodyText = String(data: data, encoding: .utf8) ?? "<non-utf8>"
             writeDebugLog("[QQ音乐] Search decode error for '\(keyword)': \(error). Body: \(bodyText.prefix(300))")
             throw LyricsError.decodingError
         }
+    }
+
+    /// LRC text for a QQ songmid via the Seoul QQ API
+    /// (`GET /lyric?songmid=...`). A non-100 `result` is no lyrics.
+    private func seoulQQLyricsText(songmid: String) throws -> String {
+        var components = URLComponents(string: SeoulLyricsServer.qqBase + "/lyric")!
+        components.queryItems = [URLQueryItem(name: "songmid", value: songmid)]
+        guard let url = components.url else {
+            throw LyricsError.decodingError
+        }
+
+        let data = try meting.fetchData(from: url)
+        let response = try JSONDecoder().decode(SeoulQQLyricResponse.self, from: data)
+        guard response.result == 100 else {
+            throw LyricsError.noSuchSong
+        }
+        return response.data.lyric
     }
 
     /// Best match for the requested track. BOTH title and artist must
@@ -568,18 +848,9 @@ final class QQMusicLyricsRepository: LyricsRepository {
     }
 
     /// Lyrics for a known QQ songmid (used by the manual match override).
-    /// Fetches the LRC via Meting directly, no search.
+    /// Fetches the LRC via the Seoul QQ API directly, no search.
     func lyricsForSongmid(_ songmid: String) throws -> LyricsDto {
-        var components = URLComponents(string: MetingLyricsRepository.metingApiBase)!
-        components.queryItems = [
-            URLQueryItem(name: "server", value: "tencent"),
-            URLQueryItem(name: "type", value: "lrc"),
-            URLQueryItem(name: "id", value: songmid),
-        ]
-        guard let lrcURL = components.url else {
-            throw LyricsError.noSuchSong
-        }
-        let (lines, timeSynced) = meting.parseLRC(try meting.lyricsText(from: lrcURL))
+        let (lines, timeSynced) = meting.parseLRC(try seoulQQLyricsText(songmid: songmid))
         guard !lines.isEmpty else {
             throw LyricsError.noSuchSong
         }
@@ -643,17 +914,7 @@ final class QQMusicLyricsRepository: LyricsRepository {
                 continue
             }
 
-            var components = URLComponents(string: MetingLyricsRepository.metingApiBase)!
-            components.queryItems = [
-                URLQueryItem(name: "server", value: "tencent"),
-                URLQueryItem(name: "type", value: "lrc"),
-                URLQueryItem(name: "id", value: song.songmid),
-            ]
-            guard let lrcURL = components.url else {
-                throw LyricsError.noSuchSong
-            }
-
-            let (lines, timeSynced) = meting.parseLRC(try meting.lyricsText(from: lrcURL))
+            let (lines, timeSynced) = meting.parseLRC(try seoulQQLyricsText(songmid: song.songmid))
             guard !lines.isEmpty else {
                 throw LyricsError.noSuchSong
             }
