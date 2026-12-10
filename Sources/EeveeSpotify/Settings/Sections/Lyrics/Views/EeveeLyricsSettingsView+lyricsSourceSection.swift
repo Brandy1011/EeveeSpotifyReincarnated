@@ -55,8 +55,10 @@ extension EeveeLyricsSettingsView {
             // lyrics, search and pick the correct one; it is cached and
             // used directly next time.
             Section {
-                NavigationLink(destination: ManualLyricsMatchView()) {
-                    Text("manual_match_lyrics".localized)
+                if #available(iOS 15.0, *) {
+                    NavigationLink(destination: ManualLyricsMatchView()) {
+                        Text("manual_match_lyrics".localized)
+                    }
                 }
             } footer: {
                 Text("manual_match_lyrics_description".localized)
