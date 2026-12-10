@@ -8,13 +8,10 @@ class EeveeLyricsSettingsViewModel: ObservableObject {
         didSet { UserDefaults.lyricsOptions = lyricsOptions }
     }
     
-    @Published var lrclibURLState = LrclibURLState.default
-    
     var animationValues: [AnyHashable] {
         [
             lyricsSource,
-            lyricsOptions,
-            lrclibURLState
+            lyricsOptions
         ]
     }
     
