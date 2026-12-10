@@ -1,6 +1,6 @@
 import Foundation
 
-/// A keyframe-based curve, matching the real SpicyLyrics extension's
+/// A keyframe-based curve, matching a karaoke extension's
 /// AnimationPoint arrays (LyricsAnimator.ts) — e.g. scale goes from 0.95
 /// at progress=0, up to 1.0505 at progress=0.7, back to 1.0 at progress=1.
 ///
