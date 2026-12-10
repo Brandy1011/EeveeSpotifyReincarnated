@@ -99,7 +99,7 @@ struct KaraokeLyricsDto: Codable {
 
     var songWriters: [String]
     var providerCode: String?
-    /// Display name for the credits footer. Nil keeps the old behaviour (Spicy Lyrics when `providerCode` is set).
+    /// Display name for the credits footer. Nil means no provider label is shown.
     var providerName: String? = nil
     var uploaderName: String? = nil
     var uploaderUrl: String? = nil
