@@ -35,7 +35,7 @@ final class KaraokeOverlayPresenter {
             isPresented = false
             topVC()?.dismiss(animated: true)
         })
-        let hosting = UIHostingController(rootView: view)
+        let hosting = KaraokeHostingController(rootView: view)
         hosting.overrideUserInterfaceStyle = .dark
         // Glass needs the player visible behind it; the animated backdrop is opaque.
         let glass = KaraokeGlass.isEnabled
@@ -65,4 +65,18 @@ final class KaraokeOverlayPresenter {
         }
         return top
     }
+}
+
+/// Hosting controller for the custom lyrics view that allows rotation to
+/// landscape as well as portrait. Spotify itself is portrait-only, so this
+/// only takes effect when the app's Info.plist also allows landscape
+/// (added at repackaging time). Other Spotify screens are unaffected —
+/// only this controller opts into landscape.
+@available(iOS 15.0, *)
+final class KaraokeHostingController<Content: View>: UIHostingController<Content> {
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        return .allButUpsideDown
+    }
+
+    override var shouldAutorotate: Bool { true }
 }
