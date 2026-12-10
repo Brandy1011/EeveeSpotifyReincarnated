@@ -4,55 +4,39 @@ import SwiftUI
 struct KaraokeLyricsView: View {
     var onDismiss: () -> Void
     @StateObject private var model: KaraokeLyricsViewModel
-    // Bumped on device rotation to force the whole view (and its
-    // GeometryReader) to be recreated with the new orientation size.
-    // viewWillTransition + setNeedsLayout alone does NOT reach the
-    // SwiftUI layout — the GeometryReader keeps the pre-rotation size,
-    // so portrait stays landscape-sized (lyrics on the right, cut off)
-    // even after the build #14 fix.
-    @State private var rotationKey = 0
+    @ObservedObject var sizeObserver: KaraokeSizeObserver
     private let options = UserDefaults.karaokeOptions
 
-    init(trackId: String?, lyrics: KaraokeLyricsDto, onDismiss: @escaping () -> Void) {
+    init(trackId: String?, lyrics: KaraokeLyricsDto, sizeObserver: KaraokeSizeObserver, onDismiss: @escaping () -> Void) {
         self.onDismiss = onDismiss
         _model = StateObject(wrappedValue: KaraokeLyricsViewModel(trackId: trackId, lyrics: lyrics, onNoLyrics: onDismiss))
+        self.sizeObserver = sizeObserver
+    }
+
+    private var screenWidth: CGFloat {
+        let w = sizeObserver.size.width
+        return w > 0 ? w : UIScreen.main.bounds.width
     }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .topTrailing) {
-                if KaraokeGlass.isEnabled {
-                    KaraokeGlassBackground().ignoresSafeArea()
-                } else {
-                    KaraokeBackgroundView()
-                }
-                if let lyrics = model.lyrics {
-                    content(lyrics: lyrics, layouts: model.layouts, screenWidth: geo.size.width)
-                        // A new song starts from its own scroll position and state.
-                        .id(model.trackId)
-                }
-                closeButton
+        ZStack(alignment: .topTrailing) {
+            if KaraokeGlass.isEnabled {
+                KaraokeGlassBackground().ignoresSafeArea()
+            } else {
+                KaraokeBackgroundView()
             }
+            if let lyrics = model.lyrics {
+                content(lyrics: lyrics, layouts: model.layouts, screenWidth: screenWidth)
+                    .id(model.trackId)
+            }
+            closeButton
         }
-        .id(rotationKey)
         .preferredColorScheme(.dark)
-        .onAppear {
-            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            rotationKey += 1
-            // Re-check after the rotation animation settles, in case the
-            // first re-render still read the pre-rotation size.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                rotationKey += 1
-            }
-        }
     }
 
     private func content(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout], screenWidth: CGFloat) -> some View {
         TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { _ in
             let currentMs = KaraokePlaybackTracker.shared.currentPositionMs()
-
             KaraokeScrollingLines(
                 lyrics: lyrics,
                 layouts: layouts,
@@ -114,7 +98,6 @@ private struct KaraokeScrollingLines: View {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: alignment, spacing: 28) {
                     Spacer().frame(height: 80)
-
                     ForEach(Array(layouts.enumerated()), id: \.offset) { index, layout in
                         KaraokeLineView(
                             layout: layout,
@@ -127,10 +110,8 @@ private struct KaraokeScrollingLines: View {
                         .padding(.horizontal, horizontalPadding)
                         .scaleEffect(x: 1, y: flip)
                     }
-
                     KaraokeCreditsFooterView(lyrics: lyrics)
                         .scaleEffect(x: 1, y: flip)
-
                     Spacer().frame(height: 200)
                 }
                 .frame(maxWidth: .infinity)
@@ -141,19 +122,17 @@ private struct KaraokeScrollingLines: View {
             }
             .onChange(of: activeLineIndex) { newIndex in
                 guard let newIndex = newIndex, newIndex < lyrics.lines.count else { return }
-                // Single-curve stand-in for an overshoot scroll.
                 withAnimation(.timingCurve(0.3, 1.4, 0.7, 1.0, duration: 0.8)) {
                     proxy.scrollTo(newIndex, anchor: .center)
                 }
             }
-            // Rotation changes the available width (and height); re-center
-            // the active line so the lyrics don't end up showing only half
-            // the screen after turning the phone.
             .onChange(of: screenWidth) { _ in
                 guard let activeLineIndex = activeLineIndex, activeLineIndex < lyrics.lines.count else { return }
                 proxy.scrollTo(activeLineIndex, anchor: .center)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    proxy.scrollTo(activeLineIndex, anchor: .center)
+                }
             }
-            // Flip the list and counter-flip rows; y-only so leading/trailing alignment isn't mirrored.
             .scaleEffect(x: 1, y: flip)
         }
         .environment(\.layoutDirection, lyrics.isRTL ? .rightToLeft : .leftToRight)
