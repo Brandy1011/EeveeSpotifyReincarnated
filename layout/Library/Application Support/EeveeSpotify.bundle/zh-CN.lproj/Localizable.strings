@@ -36,6 +36,9 @@ petitlyrics_description = "PetitLyrics：提供大量实时同步的日语歌词
 "qishui_description" = "汽水音乐：中文歌词覆盖广，含实时同步歌词。搜索通过汽水音乐接口。汽水音乐没有匹配时，会自动改用 QQ 音乐。";
 "qqmusic_description" = "QQ音乐：中文歌词最全的来源之一，含实时同步歌词与专辑封面。搜索通过 QQ 音乐接口，歌词与封面由 Meting 提供。QQ 音乐没有匹配时，会自动改用网易云音乐。";
 "netease_description" = "网易云音乐：中文歌词覆盖广，含实时同步歌词与专辑封面，由 Meting 提供。";
+"kugou_description" = "酷狗音乐：中文歌词覆盖广，含实时同步歌词与专辑封面，由 Meting 提供。";
+manual_match_lyrics = "手动匹配歌词";
+manual_match_lyrics_description = "歌词匹配错误时，手动搜索并选择正确的歌词，下次播放这首歌会直接使用。";
 
 genius_fallback = "回退到 Genius";
 genius_fallback_description = "如果 %@ 有问题，将使用 Genius 加载歌词。";
