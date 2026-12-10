@@ -1,7 +1,7 @@
 import Foundation
 
 /// Holds the most recently parsed karaoke (per-syllable) lyrics, keyed by
-/// Spotify track ID. SpicyLyricsRepository populates this as a side effect
+/// Spotify track ID. A word-timed provider populates this as a side effect
 /// whenever it parses a Type=="Syllable" response — it's the bridge between
 /// the existing LyricsRepository protocol (which only returns flattened
 /// LyricsDto, matching Spotify's native line-only protobuf schema) and the
@@ -13,7 +13,7 @@ import Foundation
 /// overlay wants to render them," both of which happen on the main app
 /// process during normal playback.
 /// Holds the most recently parsed karaoke (per-syllable) lyrics, keyed by
-/// Spotify track ID. SpicyLyricsRepository populates this as a side effect
+/// Spotify track ID. A word-timed provider populates this as a side effect
 /// whenever it parses a Type=="Syllable" response — it's the bridge between
 /// the existing LyricsRepository protocol (which only returns flattened
 /// LyricsDto, matching Spotify's native line-only protobuf schema) and the
