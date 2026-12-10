@@ -55,6 +55,19 @@ struct KaraokeBackgroundView: View {
                KaraokeBackgroundView.metalRendererSupported {
                 KaraokeMetalBackgroundView(albumArt: albumArtImage)
                     .ignoresSafeArea()
+            } else if let albumArtImage = albumArtImage,
+                      albumArtImage.size.width > 1, albumArtImage.size.height > 1 {
+                // LyricsNow / Apple Music style: the album cover itself,
+                // blurred and dimmed, fills the background. Used when the
+                // Metal renderer is unavailable (its .metallib does not load
+                // in a sideloaded IPA), so the view never falls back to a
+                // plain placeholder gradient while real artwork exists.
+                Image(uiImage: albumArtImage)
+                    .resizable()
+                    .scaledToFill()
+                    .blur(radius: 60)
+                    .overlay(Color.black.opacity(0.45))
+                    .ignoresSafeArea()
             } else {
                 gradientFallback
             }
