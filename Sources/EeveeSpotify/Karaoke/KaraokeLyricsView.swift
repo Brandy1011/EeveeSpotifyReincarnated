@@ -127,6 +127,13 @@ private struct KaraokeScrollingLines: View {
                     proxy.scrollTo(newIndex, anchor: .center)
                 }
             }
+            // Rotation changes the available width (and height); re-center
+            // the active line so the lyrics don't end up showing only half
+            // the screen after turning the phone.
+            .onChange(of: screenWidth) { _ in
+                guard let activeLineIndex = activeLineIndex, activeLineIndex < lyrics.lines.count else { return }
+                proxy.scrollTo(activeLineIndex, anchor: .center)
+            }
             // Flip the list and counter-flip rows; y-only so leading/trailing alignment isn't mirrored.
             .scaleEffect(x: 1, y: flip)
         }
