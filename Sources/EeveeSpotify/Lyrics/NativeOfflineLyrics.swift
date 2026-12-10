@@ -28,31 +28,13 @@ final class NativeOfflineLyrics {
         lock.lock(); defer { lock.unlock() }
         return withLyrics.contains(trackId)
     }
-    /// Tracks whose projected text is the selected provider's fallback to Genius.
-    private var geniusFallbacks = Set<String>()
-    var geniusFallbackCount: Int {
-        lock.lock(); defer { lock.unlock() }
-        return geniusFallbacks.count
-    }
-    var geniusFallbackIds: Set<String> {
-        lock.lock(); defer { lock.unlock() }
-        return geniusFallbacks
-    }
-    /// Sets both under the lock; the settings page refreshes if the Genius count changed.
-    private func publishProjected(lyrics: Set<String>, genius: Set<String>, replacing ids: Set<String>?) {
+    /// Sets the projected set under the lock.
+    private func publishProjected(lyrics: Set<String>, replacing ids: Set<String>?) {
         lock.lock()
-        let before = geniusFallbacks.count
         if let ids {
             withLyrics.subtract(ids); withLyrics.formUnion(lyrics)
-            geniusFallbacks.subtract(ids); geniusFallbacks.formUnion(genius)
-        } else { withLyrics = lyrics; geniusFallbacks = genius }
-        let changed = geniusFallbacks.count != before
+        } else { withLyrics = lyrics }
         lock.unlock()
-        if changed {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Notification.Name("EeveeOfflineLyricsSettingsChanged"), object: nil)
-            }
-        }
     }
     /// Cheap check for the track metadata hook, which Spotify calls very often.
     var hasAnyProviderLyrics: Bool {
@@ -162,8 +144,8 @@ final class NativeOfflineLyrics {
         let prompts = savedDisplayLyrics(Lyrics.with { $0.data.timeSynchronized = false })
             .flatMap { try? $0.serializedData() } ?? Data()
         return [codec.formatKey, codec.settingsKey(), SHA256.hash(data: prompts).description,
-                "\(UserDefaults.lyricsSource.rawValue)", "\(options.romanization)", options.lrclibUrl,
-                "\(options.geniusFallback)", EeveeSpotify.version, Self.spotifyIdentity].joined(separator: "|")
+                "\(UserDefaults.lyricsSource.rawValue)", "\(options.romanization)",
+                EeveeSpotify.version, Self.spotifyIdentity].joined(separator: "|")
     }
     /// Only Eevee writes the saved files, and it projects each write. So while nothing
     /// that every row depends on changed since the last complete pass, a launch reads
@@ -179,7 +161,7 @@ final class NativeOfflineLyrics {
         let rows = try openDatabase().projectedRows()
         let source = UserDefaults.lyricsSource
         let files = source.isReplacingLyrics ? Set(OfflineLyricsStore.shared.savedTrackIds()) : []
-        var stale = Set<String>(), shown = Set<String>(), genius = Set<String>()
+        var stale = Set<String>(), shown = Set<String>()
         for (uri, row) in rows where uri.hasPrefix("spotify:track:") {
             let id = String(uri.dropFirst("spotify:track:".count))
             // Spotify changed or removed the row, a text was saved or removed since,
@@ -190,12 +172,11 @@ final class NativeOfflineLyrics {
                 stale.insert(id)
             } else if row.lyrics {
                 shown.insert(id)
-                if row.digest?.hasSuffix(Codec.geniusFallback) == true { genius.insert(id) }
             }
         }
         // Saved texts and empty-row markers without any row of ours.
         for id in files.union(noLyrics) where rows["spotify:track:\(id)"] == nil { stale.insert(id) }
-        publishProjected(lyrics: shown, genius: genius, replacing: nil)
+        publishProjected(lyrics: shown, replacing: nil)
         return stale
     }
     /// Opens (once) and verifies the native database. Runs on `queue`.
@@ -249,7 +230,7 @@ final class NativeOfflineLyrics {
             }
             var changes: [(uri: String, data: Data?, digest: String?)] = []
             var placeholders: [(uri: String, data: Data)] = []
-            var have = Set<String>(), genius = Set<String>()
+            var have = Set<String>()
             let oldMarkerCount = noLyrics.count
             let settings = codec.settingsKey()
             for id in ids {
@@ -266,9 +247,7 @@ final class NativeOfflineLyrics {
                    // Any other text is shown as saved.
                    let shown = saved.data.lines.isEmpty ? try? lyrics.serializedData() : entry.data {
                     have.insert(id)
-                    let fallback = selected.map { $0.fallbackReason != "none" } ?? false
-                    if fallback { genius.insert(id) }
-                    let digest = codec.digest(of: shown, settings: settings, selected: selected != nil, genius: fallback)
+                    let digest = codec.digest(of: shown, settings: settings, selected: selected != nil)
                     // Our row is intact and built from this very text: nothing to encode.
                     if try database.isProjected(uri, digest: digest) { continue }
                     changes.append((uri: uri, data: try codec.encode(trackId: id, lyrics: lyrics), digest: digest))
@@ -292,7 +271,7 @@ final class NativeOfflineLyrics {
             let written = try database.update(changes)
             let empties = try database.ensurePlaceholders(placeholders)
             // Advertise a text to the native UI only after its SQLite commit.
-            publishProjected(lyrics: have, genius: genius, replacing: requested == nil ? nil : ids)
+            publishProjected(lyrics: have, replacing: requested == nil ? nil : ids)
             removedDownloads.subtract(ids)
             if requested == nil { allDownloadsRemoved = false }
             if let key { UserDefaults.container.set(key, forKey: Self.passKeyName) }
@@ -328,13 +307,11 @@ final class NativeOfflineLyrics {
         var formatKey: String { formatDigest }
         /// Ends the digest of a row built from a provider other than the selected one.
         static let otherProvider = ":other"
-        /// Ends the digest of the selected provider's text that came from its fallback to Genius.
-        static let geniusFallback = ":genius"
         /// What a row is built from: format, color settings, the saved text itself and
         /// whose text it is.
-        func digest(of saved: Data, settings: String, selected: Bool, genius: Bool) -> String {
+        func digest(of saved: Data, settings: String, selected: Bool) -> String {
             "\(formatDigest):\(settings):\(Self.sha256(saved))"
-                + (selected ? (genius ? Self.geniusFallback : "") : Self.otherProvider)
+                + (selected ? "" : Self.otherProvider)
         }
 
         init() throws {
