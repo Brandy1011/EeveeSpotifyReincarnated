@@ -256,6 +256,7 @@ private func downloadRepository(_ source: LyricsSource) -> LyricsRepository? {
     case .qishui: return QishuiLyricsRepository.shared
     case .qqmusic: return QQMusicLyricsRepository.shared
     case .netease: return NetEaseLyricsRepository.shared
+    case .kugou: return KugouLyricsRepository.shared
     case .notReplaced: return nil
     }
 }
