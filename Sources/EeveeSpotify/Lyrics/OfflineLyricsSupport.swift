@@ -52,7 +52,7 @@ func savedDisplayLyrics(_ saved: Lyrics) -> Lyrics? {
 /// Names a provider's error in a saved file, for the fallback reason upstream's header shows.
 private extension LyricsError {
     static let saved: [LyricsError] = [.noCurrentTrack, .trackMismatch, .decodingError, .noSuchSong,
-                                       .unknownError, .invalidSource, .invalidSpicyKey]
+                                       .unknownError, .invalidSource]
     var savedName: String {
         switch self {
         case .noCurrentTrack: return "noCurrentTrack"
@@ -61,7 +61,6 @@ private extension LyricsError {
         case .noSuchSong: return "noSuchSong"
         case .unknownError: return "unknownError"
         case .invalidSource: return "invalidSource"
-        case .invalidSpicyKey: return "invalidSpicyKey"
         }
     }
     /// As upstream records a failed provider: its LyricsError, anything else as unknownError.
@@ -218,9 +217,9 @@ private func offlineEntry(_ dto: LyricsDto, used: LyricsSource, source: LyricsSo
     if romanize { savedDTO.romanization = .romanized }
     var lyrics = Lyrics.with { $0.data = savedDTO.toSpotifyLyricsData(source: used.description) }
     if dto.lines.isEmpty { lyrics.data.lines = [] }
-    // The custom view's lyrics are made as playback makes them: a provider's own (Spicy Lyrics),
-    // or upstream's line-synced view of the provider's answer. Only the selected provider's,
-    // since the custom view follows it; nothing for a provider or song online has none for.
+    // The custom view's lyrics are made as playback makes them: upstream's line-synced
+    // view of the provider's answer. Only the selected provider's, since the custom
+    // view follows it; nothing for a provider or song online has none for.
     let viewLyrics = used == source && source.supportsCustomLyricsView
         ? karaoke ?? KaraokeLyricsDto.lineSynced(from: dto, providerName: used.description) : nil
     return (lyrics, viewLyrics.flatMap { try? JSONEncoder().encode($0) }, savedDTO.romanization == .romanized)
@@ -228,8 +227,7 @@ private func offlineEntry(_ dto: LyricsDto, used: LyricsSource, source: LyricsSo
 
 /// The selected provider answered while a downloaded song played: save that answer, so the
 /// song has the same lyrics offline without waiting for its turn in the download queue.
-/// A Genius fallback is not saved here: online it can stand in for a provider that was only
-/// busy, and the download queue still asks the provider.
+/// Only the selected provider's own answer is saved here.
 func savePlaybackLyrics(trackId: String, dto: LyricsDto, source: LyricsSource) {
     guard UserDefaults.offlineLyricsEnabled, source == UserDefaults.lyricsSource, source.isReplacingLyrics,
           dto.lines.contains(where: { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return }
@@ -253,14 +251,9 @@ func savePlaybackLyrics(trackId: String, dto: LyricsDto, source: LyricsSource) {
     }
 }
 
-private let petitDownloadRepository = PetitLyricsRepository()
-
 private func downloadRepository(_ source: LyricsSource) -> LyricsRepository? {
     switch source {
-    case .genius: return GeniusLyricsRepository.shared
-    case .lrclib: return LrclibLyricsRepository.shared
-    case .petit: return petitDownloadRepository
-    case .spicylyrics: return SpicyLyricsRepository.shared
+    case .qishui: return QishuiLyricsRepository.shared
     case .qqmusic: return QQMusicLyricsRepository.shared
     case .netease: return NetEaseLyricsRepository.shared
     case .notReplaced: return nil
@@ -289,7 +282,7 @@ func downloadProviderLyrics(trackId: String, metadata: (title: String, artist: S
     // URI-only requests (download queue, Spotify's plugin): local catalog first,
     // then Spotify's native track service, then the Web API with the captured token.
     var title = metadata?.title ?? "", artist = metadata?.artist ?? ""
-    let needsMetadata = source == .genius || source == .lrclib || source == .petit || source == .qqmusic || source == .netease
+    let needsMetadata = source == .qishui || source == .qqmusic || source == .netease
     func known() -> Bool { !title.isEmpty && !artist.isEmpty }
     if !known(), let found = EeveeOfflineLyricsDownloader.pixieCatalogMetadata(trackId: trackId) {
         title = found.title; artist = found.artist
@@ -319,9 +312,7 @@ func downloadProviderLyrics(trackId: String, metadata: (title: String, artist: S
         let query = LyricsSearchQuery(title: title, primaryArtist: artist, spotifyTrackId: trackId)
         return try LyricsDownloadHTTP.perform(isCancelled: { !stillWanted() }, startRequest: startWhenActive) {
             let dto = try repository.getLyrics(query, options: options)
-            if dto.lines.isEmpty && repository is LrclibLyricsRepository { return (dto, nil) }
             guard dto.lines.contains(where: { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
-                if repository is GeniusLyricsRepository { throw LyricsError.noSuchSong }
                 throw LyricsError.decodingError
             }
             return (dto, LyricsDownloadHTTP.downloadedKaraoke)
@@ -337,34 +328,11 @@ func downloadProviderLyrics(trackId: String, metadata: (title: String, artist: S
         (dto, karaoke) = try fetch(repository)
     } catch {
         // A cooldown/cancellation must not start another provider. Other errors
-        // retain the configured Genius fallback, without turning a temporary
+        // are final for this attempt, without turning a temporary
         // primary failure into a permanent "no lyrics" marker.
         if shouldStopProviderFallback(error) { throw error }
         guard stillWanted() else { throw URLError(.cancelled) }
-        // A recheck of a saved Genius fallback asks the selected provider only.
-        guard source != .genius, options.geniusFallback, !recheck else { throw error }
-        let primaryError = error
-        // Spicy can search by ID alone. Genius needs verified track metadata,
-        // including when the automatic catalog scan has only returned URIs.
-        if !known() {
-            if primaryError is OfflineLyricsFetchError { throw primaryError }
-            do { try requireMetadata() }
-            catch OfflineLyricsFetchError.noMetadata {
-                if case LyricsError.noSuchSong = primaryError { throw OfflineLyricsFetchError.noMetadata }
-                throw primaryError
-            }
-        }
-        used = .genius
-        fallbackReason = LyricsError(failure: primaryError).savedName
-        do {
-            (dto, _) = try fetch(GeniusLyricsRepository.shared)
-        } catch {
-            if shouldStopProviderFallback(error) { throw error }
-            // Both providers must report a genuine miss before the worker may
-            // remember it. An invalid primary API key is not a missing song.
-            if case LyricsError.noSuchSong = primaryError { throw error }
-            throw primaryError
-        }
+        throw error
     }
     guard stillWanted() else { throw URLError(.cancelled) }
     let (lyrics, savedKaraoke, romanized) = offlineEntry(dto, used: used, source: source, options: options, karaoke: karaoke)
@@ -373,8 +341,6 @@ func downloadProviderLyrics(trackId: String, metadata: (title: String, artist: S
                          romanized: romanized, fallbackReason: fallbackReason, revision: revision) else { throw URLError(.cancelled) }
     let outcomes = LyricsNotFoundStore.shared
     outcomes.succeeded(trackId, source: source.rawValue)
-    // A Genius fallback stands in until the selected provider is asked again tomorrow.
-    if fallbackReason != "none" { outcomes.retryLater(trackId, source: source.rawValue) }
     writeDebugLog("[Lyrics] download \(trackId): \(used.description), \(dto.lines.count) lines saved\(savedKaraoke == nil ? "" : " with the custom view's lyrics")")
     // What Spotify's offline plugin gets, as the saved file shows it.
     return savedDisplayLyrics(lyrics) ?? lyrics
@@ -417,8 +383,8 @@ func eeveeLyricsData(_ path: String, originalLyrics: Lyrics? = nil, task: URLSes
                   let entry = savedOfflineLyricsEntry(trackId: trackId, allowOtherProvider: true),
                   var lyrics = savedDisplayLyrics(entry) else { throw error }
             applyLyricsColors(&lyrics, originalLyrics: nil)
-            // Upstream's header names the selected provider's error; after a Genius fallback
-            // `error` is Genius's, so take the one upstream's fetch recorded for this song.
+            // Upstream's header names the selected provider's error, so take the one
+            // upstream's fetch recorded for this song.
             applySavedLyricsState(entry, failure: SelectedProviderFailure.shared.take(trackId: trackId) ?? error)
             writeDebugLog("[Lyrics] \(trackId): provider has no lyrics online (\(error)); saved lyrics are shown")
             return try lyrics.serializedData()
