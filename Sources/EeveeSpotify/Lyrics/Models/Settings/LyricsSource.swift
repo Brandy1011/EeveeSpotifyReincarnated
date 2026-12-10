@@ -1,6 +1,6 @@
 import Foundation
 
-enum LyricsSource: Int, CaseIterable, CustomStringConvertible {
+enum LyricsSource: Int, CaseIterable, CustomStringConvertible, Codable {
     // Raw values are persisted in UserDefaults; keep them stable.
     // Trimmed 2026-12-10 to only Qishui / QQ / NetEase (user request).
     // A stored value for a removed source falls back to defaultSource.
