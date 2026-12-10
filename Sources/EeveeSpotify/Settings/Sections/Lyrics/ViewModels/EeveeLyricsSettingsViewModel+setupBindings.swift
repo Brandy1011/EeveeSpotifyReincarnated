@@ -3,29 +3,6 @@ import Combine
 
 extension EeveeLyricsSettingsViewModel {
     func setupBindings() {
-        $lyricsOptions
-            .map(\.lrclibUrl)
-            .map { urlString -> AnyPublisher<LrclibURLState, Never> in
-                guard let url = URL(string: urlString) else {
-                    return Just(.invalidURL).eraseToAnyPublisher()
-                }
-                
-                if url.host == "lrclib.net" {
-                    return Just(.originalURL).eraseToAnyPublisher()
-                }
-                
-                return URLSession.shared.dataTaskPublisher(for: url)
-                    .map { _ in
-                        LrclibLyricsRepository.shared.apiUrl = urlString
-                        return LrclibURLState.ok
-                    }
-                    .catch { _ in Just(LrclibURLState.unreachableURL) }
-                    .eraseToAnyPublisher()
-            }
-            .switchToLatest()
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$lrclibURLState)
-
         // Saved lyrics belong to the options they were fetched with.
         $lyricsOptions
             .map(\.downloadOptions)
@@ -43,10 +20,6 @@ extension EeveeLyricsSettingsViewModel {
             .dropFirst()
             .sink { [weak self] newSource in
                 guard let self = self else { return }
-                
-                if newSource == .lrclib {
-                    self.lyricsOptions.lrclibUrl = LrclibLyricsRepository.originalApiUrl
-                }
                 
                 UserDefaults.lyricsSource = newSource
 
