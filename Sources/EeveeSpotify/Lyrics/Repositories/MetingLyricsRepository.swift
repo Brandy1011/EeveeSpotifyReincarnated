@@ -4,7 +4,8 @@ import Foundation
 /// Simplified, so a Traditional query (e.g. 蘭亭序 / 周杰倫 from Spotify)
 /// matches Simplified results (e.g. 兰亭序 / 周杰伦 from NetEase/QQ).
 /// Falls back to the original string when the transform is unavailable.
-private func normalizedForMatch(_ s: String) -> String {
+// Shared with QishuiLyricsRepository (same module).
+func normalizedForMatch(_ s: String) -> String {
     let simplified = s.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? s
     return simplified.lowercased()
 }
@@ -42,12 +43,10 @@ enum MetingServer: String {
 /// player uses. Meting wraps the platforms' own endpoints, so no platform
 /// account, cookie or API key is needed.
 ///
-/// Search results are matched to the requested track by title + artist
-/// (same strategy as `GeniusLyricsRepository.mostRelevantHitResult`);
+/// Search results are matched to the requested track by title + artist;
 /// a result is only accepted when its title matches, so a wrong song's
 /// lyrics are never returned. When nothing matches, `LyricsError.noSuchSong`
-/// is thrown and the tweak's Genius fallback runs, exactly like the other
-/// providers.
+/// is thrown and the caller tries the next provider in the chain.
 class MetingLyricsRepository: LyricsRepository {
     /// Public Meting API host. Kept as a constant (not a user setting) so
     /// no `LyricsOptions` migration is needed.
@@ -75,9 +74,7 @@ class MetingLyricsRepository: LyricsRepository {
 
         session = URLSession(configuration: configuration)
     }
-
-    /// Synchronous fetch that honours the tweak's download gating, mirroring
-    /// `GeniusLyricsRepository.perform`.
+    /// Synchronous fetch that honours the tweak's download gating.
     func fetchData(from url: URL) throws -> Data {
         let request = URLRequest(url: url)
 
@@ -407,8 +404,7 @@ private struct QQSongList: Decodable {
 ///
 /// If QQ Music has no match for a track (or its search is unreachable), the
 /// provider falls back to NetEase Cloud Music for that track, so Chinese
-/// lyrics still load instead of falling through to Genius (which has poor
-/// Chinese coverage). `providerCredit` always names the platform that
+/// lyrics still load. `providerCredit` always names the platform that
 /// actually supplied the lyrics.
 final class QQMusicLyricsRepository: LyricsRepository {
     static let shared = QQMusicLyricsRepository()
@@ -552,17 +548,8 @@ final class QQMusicLyricsRepository: LyricsRepository {
         } catch LyricsError.noSuchSong {
             // QQ Music has no match (or its search is unreachable from this
             // network) — fall back to NetEase for this track so Chinese
-            // lyrics still load instead of Genius, which has poor Chinese
-            // coverage. The credit names the platform that supplied them.
+            // lyrics still load. The credit names the platform that supplied them.
             writeDebugLog("[QQ音乐] No QQ match for '\(query.title)' / '\(query.primaryArtist)', falling back to NetEase")
-            do {
                 return try neteaseFallback.getLyrics(query, options: options)
-            } catch LyricsError.noSuchSong {
-                // NetEase also has no match — try LRCLIB, which has good
-                // coverage of Chinese songs (synced where available).
-                writeDebugLog("[QQ音乐] NetEase also has no match for '\(query.title)' / '\(query.primaryArtist)', falling back to LRCLIB")
-                return try LrclibLyricsRepository.shared.getLyrics(query, options: options)
-            }
-        }
     }
 }
