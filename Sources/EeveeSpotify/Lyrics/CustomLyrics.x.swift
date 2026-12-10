@@ -13,9 +13,6 @@ struct LyricsAvailabilityGroup: HookGroup { }   // 9.1.x+: has_lyrics forcing on
 var lyricsState = LyricsLoadingState()
 
 
-private let geniusLyricsRepository = GeniusLyricsRepository()
-private let petitLyricsRepository = PetitLyricsRepository()
-
 // Overload for 9.1.6 where we only have track ID from URL
 private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
 
@@ -32,7 +29,7 @@ private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
     var metadataStep = "none"
     let reportedTrackId = KaraokePlaybackTracker.shared.playerReportedTrackId()
 
-    let needsMetadata = source == .genius || source == .lrclib || source == .petit || source == .qqmusic || source == .netease
+    let needsMetadata = source == .qishui || source == .qqmusic || source == .netease
 
     // 1. Use cached metadata if it's for the same track
     if capturedTrackId == trackId, let title = capturedTrackTitle, let artist = capturedArtistName {
@@ -124,18 +121,12 @@ private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
     var repository: LyricsRepository
 
     switch source {
-    case .genius:
-        repository = geniusLyricsRepository
-    case .lrclib:
-        repository = LrclibLyricsRepository.shared
-    case .petit:
-        repository = petitLyricsRepository
+    case .qishui:
+        repository = QishuiLyricsRepository.shared
     case .qqmusic:
         repository = QQMusicLyricsRepository.shared
     case .netease:
         repository = NetEaseLyricsRepository.shared
-    case .spicylyrics:
-        repository = SpicyLyricsRepository.shared
     case .notReplaced:
         throw LyricsError.invalidSource
     }
@@ -159,19 +150,7 @@ private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
             lyricsState.fallbackError = .unknownError
         }
         SelectedProviderFailure.shared.record(trackId: searchQuery.spotifyTrackId, error: lyricsState.fallbackError)
-
-        // Attempt Genius fallback if enabled and the primary source isn't already Genius.
-        // Genius requires title + artist to search — only attempt if we have them.
-        let canFallbackToGenius = source != .genius
-            && UserDefaults.lyricsOptions.geniusFallback
-            && !(currentTitle ?? "").isEmpty
-            && !(currentArtist ?? "").isEmpty
-        if canFallbackToGenius {
-            source = .genius
-            lyricsDto = try geniusLyricsRepository.getLyrics(searchQuery, options: options)
-        } else {
-            throw error
-        }
+        throw error
     }
     
     lyricsState.isEmpty = lyricsDto.lines.isEmpty
@@ -227,18 +206,12 @@ private func loadCustomLyricsForCurrentTrack() throws -> Lyrics {
     var repository: LyricsRepository
 
     switch source {
-    case .genius:
-        repository = geniusLyricsRepository
-    case .lrclib:
-        repository = LrclibLyricsRepository.shared
-    case .petit:
-        repository = petitLyricsRepository
+    case .qishui:
+        repository = QishuiLyricsRepository.shared
     case .qqmusic:
         repository = QQMusicLyricsRepository.shared
     case .netease:
         repository = NetEaseLyricsRepository.shared
-    case .spicylyrics:
-        repository = SpicyLyricsRepository.shared
     case .notReplaced:
         throw LyricsError.invalidSource
     }
@@ -263,14 +236,7 @@ private func loadCustomLyricsForCurrentTrack() throws -> Lyrics {
             lyricsState.fallbackError = .unknownError
         }
         
-        if source == .genius || !UserDefaults.lyricsOptions.geniusFallback {
-            throw error
-        }
-        
-        source = .genius
-        repository = GeniusLyricsRepository()
-        
-        lyricsDto = try repository.getLyrics(searchQuery, options: options)
+        throw error
     }
     
     lyricsState.isEmpty = lyricsDto.lines.isEmpty
