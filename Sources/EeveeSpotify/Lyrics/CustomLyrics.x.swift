@@ -16,7 +16,9 @@ var lyricsState = LyricsLoadingState()
 // Overload for 9.1.6 where we only have track ID from URL
 private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
 
-    var source = UserDefaults.lyricsSource
+    // Fixed automatic chain (Qishui -> QQ -> NetEase -> Kugou); the source
+    // picker is removed. Only the on/off toggle (notReplaced) still applies.
+    let replacementEnabled = UserDefaults.lyricsSource.isReplacingLyrics
 
     var currentTitle: String? = nil
     var currentArtist: String? = nil
@@ -29,7 +31,7 @@ private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
     var metadataStep = "none"
     let reportedTrackId = KaraokePlaybackTracker.shared.playerReportedTrackId()
 
-    let needsMetadata = source == .qishui || source == .qqmusic || source == .netease
+    let needsMetadata = replacementEnabled
 
     // 1. Use cached metadata if it's for the same track
     if capturedTrackId == trackId, let title = capturedTrackTitle, let artist = capturedArtistName {
@@ -106,7 +108,7 @@ private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
     }
 
     if needsMetadata && !hasMetadata {
-        writeDebugLog("[Lyrics] \(trackId): no title/artist for \(source.description), cannot search (reportedId=\(reportedTrackId ?? "nil"))")
+        writeDebugLog("[Lyrics] \(trackId): no title/artist for automatic chain, cannot search (reportedId=\(reportedTrackId ?? "nil"))")
         throw LyricsError.noSuchSong
     }
 
@@ -117,31 +119,37 @@ private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
     )
     
     let options = UserDefaults.lyricsOptions
-    
-    var repository: LyricsRepository
 
-    switch source {
-    case .qishui:
-        repository = QishuiLyricsRepository.shared
-    case .qqmusic:
-        repository = QQMusicLyricsRepository.shared
-    case .netease:
-        repository = NetEaseLyricsRepository.shared
-    case .notReplaced:
+    guard replacementEnabled else {
         throw LyricsError.invalidSource
     }
-    
+
     let lyricsDto: LyricsDto
-    
+
     lyricsState = LyricsLoadingState()
 
     // The custom lyrics button shows only lyrics this fetch produced; whatever it had
     // stays until the fetch ends, so asking again for the same song never hides it.
     let karaokeMark = KaraokeLyricsStore.shared.mark()
     defer { KaraokeLyricsStore.shared.settle(trackId: searchQuery.spotifyTrackId, since: karaokeMark) }
-    
+
+    // Manual override first: a user-picked match for this track wins over
+    // the automatic chain. A stale override falls through to the chain.
+    // The chain head is Qishui; QQ -> NetEase -> Kugou are fallbacks inside
+    // the repositories.
     do {
-        lyricsDto = try repository.getLyrics(searchQuery, options: options)
+        lyricsDto = try {
+            if let manual = ManualLyricsOverrideStore.shared.override(forTrackId: trackId) {
+                do {
+                    let dto = try ManualLyricsOverrideStore.shared.fetchOverrideLyrics(manual, spotifyTrackId: trackId)
+                    writeDebugLog("[Lyrics] \(trackId): manual match (\(manual.provider.description))")
+                    return dto
+                } catch {
+                    writeDebugLog("[Lyrics] manual match for \(trackId) failed (\(error)), falling back to automatic chain")
+                }
+            }
+            return try QishuiLyricsRepository.shared.getLyrics(searchQuery, options: options)
+        }()
     }
     catch let error {
         if let lyricsError = error as? LyricsError {
@@ -152,6 +160,10 @@ private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
         SelectedProviderFailure.shared.record(trackId: searchQuery.spotifyTrackId, error: lyricsState.fallbackError)
         throw error
     }
+
+    // The provider that actually supplied the lyrics (from the chain or
+    // the manual override) labels the result.
+    let source = LyricsSource.fromProviderCredit(lyricsDto.providerCredit)
     
     lyricsState.isEmpty = lyricsDto.lines.isEmpty
     
@@ -200,33 +212,34 @@ private func loadCustomLyricsForCurrentTrack() throws -> Lyrics {
     )
     
     let options = UserDefaults.lyricsOptions
-    var source = UserDefaults.lyricsSource
-    
-    // switched to swift 5.8 syntax to compile with Theos on Linux.
-    var repository: LyricsRepository
 
-    switch source {
-    case .qishui:
-        repository = QishuiLyricsRepository.shared
-    case .qqmusic:
-        repository = QQMusicLyricsRepository.shared
-    case .netease:
-        repository = NetEaseLyricsRepository.shared
-    case .notReplaced:
+    guard UserDefaults.lyricsSource.isReplacingLyrics else {
         throw LyricsError.invalidSource
     }
-    
+
     let lyricsDto: LyricsDto
-    
+
     lyricsState = LyricsLoadingState()
 
     // The custom lyrics button shows only lyrics this fetch produced; whatever it had
     // stays until the fetch ends, so asking again for the same song never hides it.
     let karaokeMark = KaraokeLyricsStore.shared.mark()
     defer { KaraokeLyricsStore.shared.settle(trackId: searchQuery.spotifyTrackId, since: karaokeMark) }
-    
+
+    // Manual override first, then the fixed chain (Qishui -> QQ -> NetEase -> Kugou).
     do {
-        lyricsDto = try repository.getLyrics(searchQuery, options: options)
+        lyricsDto = try {
+            if let manual = ManualLyricsOverrideStore.shared.override(forTrackId: searchQuery.spotifyTrackId) {
+                do {
+                    let dto = try ManualLyricsOverrideStore.shared.fetchOverrideLyrics(manual, spotifyTrackId: searchQuery.spotifyTrackId)
+                    writeDebugLog("[Lyrics] \(searchQuery.spotifyTrackId): manual match (\(manual.provider.description))")
+                    return dto
+                } catch {
+                    writeDebugLog("[Lyrics] manual match for \(searchQuery.spotifyTrackId) failed (\(error)), falling back to automatic chain")
+                }
+            }
+            return try QishuiLyricsRepository.shared.getLyrics(searchQuery, options: options)
+        }()
     }
     catch let error {
         if let error = error as? LyricsError {
@@ -235,9 +248,12 @@ private func loadCustomLyricsForCurrentTrack() throws -> Lyrics {
         else {
             lyricsState.fallbackError = .unknownError
         }
-        
+
         throw error
     }
+
+    // The provider that actually supplied the lyrics labels the result.
+    let source = LyricsSource.fromProviderCredit(lyricsDto.providerCredit)
     
     lyricsState.isEmpty = lyricsDto.lines.isEmpty
     
@@ -294,10 +310,8 @@ func invalidateLyricsForSourceChange() {
 /// before Spotify fires its `/color-lyrics/v2` request.
 /// Safe to call multiple times — duplicate calls for the same track are ignored.
 func prefetchLyricsIfNeeded(trackId: String) {
-    let source = UserDefaults.lyricsSource
-    guard source.isReplacingLyrics else { return }
-    // A waiting result from another provider is stale, not "already done".
-    if let waiting = prefetchedResult, waiting.source != source { prefetchedResult = nil }
+    // Fixed chain: only the on/off toggle matters now.
+    guard UserDefaults.lyricsSource.isReplacingLyrics else { return }
     // Already have a result waiting, or already fetching — nothing to do.
     if prefetchedResult?.trackId == trackId { return }
     if prefetchingTrackId == trackId { return }
@@ -335,15 +349,15 @@ func prefetchLyricsIfNeeded(trackId: String) {
                 }
             }
 
-            // The provider may have been switched while this was in flight.
-            guard UserDefaults.lyricsSource == source else {
-                writeDebugLog("[Lyrics] prefetch for \(trackId) discarded: provider changed")
+            // Lyrics replacement may have been switched off while this was in flight.
+            guard UserDefaults.lyricsSource.isReplacingLyrics else {
+                writeDebugLog("[Lyrics] prefetch for \(trackId) discarded: lyrics replacement switched off")
                 KaraokeLyricsStore.shared.remove(trackId: trackId)
                 return
             }
 
             if let data = try? lyrics.serializedData() {
-                prefetchedResult = PrefetchedLyrics(trackId: trackId, source: source, data: data)
+                prefetchedResult = PrefetchedLyrics(trackId: trackId, source: .defaultSource, data: data)
                 writeDebugLog("[Lyrics] prefetch complete for \(trackId)")
             }
         } catch {
@@ -389,7 +403,7 @@ func getLyricsDataForCurrentTrack(_ originalPath: String, originalLyrics: Lyrics
     // so it falls back to static/bg/gray coloring in that case — see the caveat
     // in prefetchLyricsIfNeeded.
     if let prefetched = prefetchedResult, prefetched.trackId == trackIdentifier,
-       prefetched.source == UserDefaults.lyricsSource {
+       UserDefaults.lyricsSource.isReplacingLyrics {
         prefetchedResult = nil
         writeDebugLog("[Lyrics] using prefetched result for \(trackIdentifier)")
         return prefetched.data
@@ -426,11 +440,11 @@ func getLyricsDataForCurrentTrack(_ originalPath: String, originalLyrics: Lyrics
         semaphore.signal()
     }
     guard semaphore.wait(timeout: .now() + fallbackTimeout) == .success else {
-        writeDebugLog("[Lyrics] \(trackIdentifier): \(UserDefaults.lyricsSource.description) took longer than \(fallbackTimeout)s — Spotify's own lyrics are used for this song")
+        writeDebugLog("[Lyrics] \(trackIdentifier): automatic chain took longer than \(fallbackTimeout)s — Spotify's own lyrics are used for this song")
         throw LyricsError.noSuchSong
     }
     if let fetchedError = fetchedError {
-        writeDebugLog("[Lyrics] \(trackIdentifier): \(UserDefaults.lyricsSource.description) failed: \(fetchedError)")
+        writeDebugLog("[Lyrics] \(trackIdentifier): automatic chain failed: \(fetchedError)")
         throw fetchedError
     }
     guard var lyrics = fetchedLyrics else {
