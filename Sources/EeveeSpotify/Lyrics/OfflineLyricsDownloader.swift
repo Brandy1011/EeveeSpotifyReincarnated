@@ -29,7 +29,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
         var operation: Operation?
         var priority: Operation.QueuePriority
         var isRateLimitRetry = false
-        /// Asks the selected provider again for a saved Genius fallback; keeps it otherwise.
+        /// Re-asks the selected provider for a saved track whose retry is due; keeps the saved text otherwise.
         var recheck = false
         let metadataTimeout: TimeInterval
         let queuedAt = Date()
@@ -445,10 +445,9 @@ final class EeveeOfflineLyricsDownloader: NSObject {
         let store = LyricsNotFoundStore.shared
         let source = job.source.rawValue
         if job.recheck {
-            // The saved Genius text stays and the selected provider is asked again tomorrow
+            // The saved text stays and the selected provider is asked again tomorrow
             // (booked when the recheck was queued). A rejected key still pauses the provider.
-            if case LyricsError.invalidSpicyKey = error { store.providerRefused(source: source) }
-            else if let http = error as? LyricsProviderHTTPError, http.status == 401 || http.status == 403 {
+            if let http = error as? LyricsProviderHTTPError, http.status == 401 || http.status == 403 {
                 store.providerRefused(source: source)
             }
             return
@@ -460,8 +459,6 @@ final class EeveeOfflineLyricsDownloader: NSObject {
             store.retryLater(job.id, source: source, delay: LyricsNotFoundStore.missRetryDelay)
         } else if error is ProviderRefusedError {
             return
-        } else if case LyricsError.invalidSpicyKey = error {
-            store.providerRefused(source: source)
         } else if let http = error as? LyricsProviderHTTPError, http.status == 401 || http.status == 403 {
             store.providerRefused(source: source)
         } else {
@@ -528,7 +525,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
             if known > 0 {
                 writeDebugLog("[Lyrics] \(reason): skipped \(known) tracks with a known result (no lyrics, or retry tomorrow)")
             }
-            // Due and saved: a Genius fallback whose daily recheck with the selected provider is due.
+            // Due and saved: a saved track whose daily recheck with the selected provider is due.
             // The next one is booked now, so a recheck cut short is not lost.
             let recheck = store.automaticallyRetryableTrackIds(Array(due.subtracting(lacking)))
                 .filter { store.hasFile(trackId: $0, source: source.rawValue) }
@@ -552,7 +549,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
                     writeDebugLog("[Lyrics] \(reason): \(current.count - rechecks.count) tracks lack \(source.description) lyrics")
                 }
                 if !rechecks.isEmpty {
-                    writeDebugLog("[Lyrics] \(reason): asking \(source.description) again for \(rechecks.count) Genius fallbacks")
+                    writeDebugLog("[Lyrics] \(reason): asking \(source.description) again for \(rechecks.count) saved tracks")
                 }
                 self.enqueue(current.map { ["uri": "spotify:track:\($0)"] }, allowPreviouslyDeleted: false,
                              priority: priority, tracksRefresh: showsProgress, rateLimitRetryIds: rateLimitRetryIds,
@@ -977,7 +974,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
                 "statistics_loading": !downloader.statisticsReady,
                 "scan_active": downloader.scanningLibrary, "scan_completed": downloader.scanCompleted, "scan_total": downloader.scanTotal,
                 "enabled": UserDefaults.offlineLyricsEnabled, "available": UserDefaults.lyricsSource.isReplacingLyrics,
-                "tracks": downloader.savedTracks, "bytes": downloader.savedBytes, "genius_tracks": NativeOfflineLyrics.shared.geniusFallbackCount, "source": UserDefaults.lyricsSource.description, "pending": downloader.pending.count, "batch": visibleBatch] as NSDictionary
+                "tracks": downloader.savedTracks, "bytes": downloader.savedBytes, "source": UserDefaults.lyricsSource.description, "pending": downloader.pending.count, "batch": visibleBatch] as NSDictionary
     }
     @objc static func setDownloadsEnabled(_ enabled: Bool) {
         shared.flushRemovals()
@@ -1064,11 +1061,8 @@ final class EeveeOfflineLyricsDownloader: NSObject {
         // thousands of tracks must finish in the worker, without blocking UIKit.
         shared.statisticsQueue.async {
             let missing = Set(OfflineLyricsStore.shared.missingTrackIds(Array(ids), source: source.rawValue, options: options))
-            // The button also asks the selected provider again for every Genius fallback, now.
-            let genius = NativeOfflineLyrics.shared.geniusFallbackIds.intersection(ids)
-            for id in genius { LyricsNotFoundStore.shared.retryLater(id, source: source.rawValue) }
             let needed = unique.filter { row in
-                row["uri"].flatMap(trackId).map { missing.contains($0) || genius.contains($0) } ?? false
+                row["uri"].flatMap(trackId).map { missing.contains($0) } ?? false
             }
             DispatchQueue.main.async {
                 guard shared.batchID == token, shared.scanningLibrary else { return }
@@ -1080,7 +1074,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
                     shared.batchID = nil; shared.scheduleRateLimitRetriesIfReady(); shared.changed(); return
                 }
                 let current = needed.filter { $0["uri"].flatMap(trackId).map(valid.contains) ?? false }
-                shared.startBatch(current, catalog: unique, token: token, recheck: genius)
+                shared.startBatch(current, catalog: unique, token: token)
             }
         }
     }
