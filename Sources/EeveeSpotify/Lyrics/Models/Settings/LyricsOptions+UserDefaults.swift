@@ -5,8 +5,6 @@ extension UserDefaults {
         key: "lyricsOptions",
         defaultValue: LyricsOptions(
             romanization: false,
-            lrclibUrl: LrclibLyricsRepository.originalApiUrl,
-            geniusFallback: true,
             showFallbackReasons: true,
             hideOnError: false
         )
