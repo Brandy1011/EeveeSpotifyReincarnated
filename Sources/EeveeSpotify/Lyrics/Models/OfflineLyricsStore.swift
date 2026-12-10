@@ -18,7 +18,7 @@ final class OfflineLyricsStore {
         /// Kept as bytes so reading an entry never decodes it.
         let karaoke: Data?
         /// What upstream's lyrics header shows for the provider's answer: whether the text
-        /// was romanized, and why the selected provider fell back to Genius ("none": it did not).
+        /// was romanized, and why the selected provider fell back ("none": it did not).
         let romanized: Bool
         let fallbackReason: String
     }
@@ -150,7 +150,7 @@ final class OfflineLyricsStore {
     }
 
     private func matches(_ saved: LyricsOptions, _ requested: LyricsOptions) -> Bool {
-        saved.romanization == requested.romanization && saved.lrclibUrl == requested.lrclibUrl && saved.geniusFallback == requested.geniusFallback
+        saved.romanization == requested.romanization
     }
     /// Cache only settings metadata for button state, not another copy of all lyrics.
     /// Subsequent progress updates don't reread/decode the entire song library.
