@@ -399,7 +399,7 @@ class MetingLyricsRepository: LyricsRepository {
 private struct SeoulNetEaseSong: Decodable {
     var name: String
     var id: Int
-    var artists: [SeoulNetEaseArtist]
+    private var artists: [SeoulNetEaseArtist]
 
     private struct SeoulNetEaseArtist: Decodable {
         var name: String
