@@ -12,8 +12,17 @@ import MetalKit
 /// up empty, or if Metal itself is unavailable (e.g. simulator).
 @available(iOS 15.0, *)
 struct KaraokeBackgroundView: View {
+    /// The shared cover loader owned by KaraokeLyricsView. Its downloaded
+    /// provider cover is the primary background image; the locator result
+    /// below is only the fallback for tracks whose provider gave no cover
+    /// URL. The loader is observed so the background swaps in the moment
+    /// the download lands, instead of staying on the placeholder gradient.
+    @ObservedObject var coverLoader: KaraokeCoverArtLoader
     @State private var albumArtImage: UIImage?
     @State private var colors: [Color] = KaraokeBackgroundView.placeholderColors
+
+    /// The downloaded provider cover wins over the locator result.
+    private var effectiveImage: UIImage? { coverLoader.image ?? albumArtImage }
 
     private static let placeholderColors: [Color] = [
         Color(red: 0.07, green: 0.35, blue: 0.45),
@@ -50,12 +59,12 @@ struct KaraokeBackgroundView: View {
 
     var body: some View {
         Group {
-            if let albumArtImage = albumArtImage,
+            if let albumArtImage = effectiveImage,
                albumArtImage.size.width > 1, albumArtImage.size.height > 1,
                KaraokeBackgroundView.metalRendererSupported {
                 KaraokeMetalBackgroundView(albumArt: albumArtImage)
                     .ignoresSafeArea()
-            } else if let albumArtImage = albumArtImage,
+            } else if let albumArtImage = effectiveImage,
                       albumArtImage.size.width > 1, albumArtImage.size.height > 1 {
                 // LyricsNow / Apple Music style: the album cover itself,
                 // blurred and dimmed, fills the background. Used when the
@@ -73,6 +82,12 @@ struct KaraokeBackgroundView: View {
             }
         }
         .onAppear { loadAlbumArt() }
+        // The loader image arrives asynchronously (URL download); refresh
+        // the gradient colors from it too, so the fallback gradient matches
+        // the real cover when the Metal/blur path is unavailable.
+        .onReceive(coverLoader.$image) { newImage in
+            if let newImage { extractColors(from: newImage) }
+        }
     }
 
     @available(iOS 15.0, *)

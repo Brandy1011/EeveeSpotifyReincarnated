@@ -101,6 +101,13 @@ struct KaraokeLyricsDto: Codable {
     var providerCode: String?
     /// Display name for the credits footer. Nil means no provider label is shown.
     var providerName: String? = nil
+    /// Album cover URL from the lyrics provider, carried over from
+    /// LyricsDto.coverArtURL (QQ via y.gtimg.cn, NetEase via the Seoul
+    /// detail endpoint, Qishui via seo_track). The custom lyrics view
+    /// downloads its big cover from this instead of relying on
+    /// AlbumArtLocator, which failed on-device and left the background on
+    /// the flat placeholder gradient. Nil when the provider gave no cover.
+    var coverArtURL: String? = nil
     var uploaderName: String? = nil
     var uploaderUrl: String? = nil
     var makerName: String? = nil

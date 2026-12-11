@@ -38,6 +38,8 @@ extension KaraokeLyricsDto {
         }
 
         guard !lines.isEmpty else { return nil }
-        return KaraokeLyricsDto(lines: lines, songWriters: [], providerCode: nil, providerName: providerName)
+        // Carry the provider's cover URL through: the custom lyrics view
+        // downloads its big cover from it (see KaraokeLyricsDto.coverArtURL).
+        return KaraokeLyricsDto(lines: lines, songWriters: [], providerCode: nil, providerName: providerName, coverArtURL: dto.coverArtURL)
     }
 }

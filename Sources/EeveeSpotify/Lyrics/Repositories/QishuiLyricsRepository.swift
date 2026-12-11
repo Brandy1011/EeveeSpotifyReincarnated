@@ -449,6 +449,14 @@ final class QishuiLyricsRepository: LyricsRepository {
             cover = coverURL(from: album)
         }
 
+        // The word-timed karaoke DTO is built by parseSeoLyric before the
+        // cover is known; attach it here so the custom view's big cover
+        // comes from the same seo_track album art as the line DTO.
+        var finalKaraoke = karaoke
+        if let cover, finalKaraoke?.coverArtURL == nil {
+            finalKaraoke?.coverArtURL = cover
+        }
+
         let dto = LyricsDto(
             lines: lines,
             timeSynced: true,
@@ -456,7 +464,7 @@ final class QishuiLyricsRepository: LyricsRepository {
             providerCredit: "汽水音乐",
             coverArtURL: cover
         )
-        return (dto, karaoke)
+        return (dto, finalKaraoke)
     }
 
     /// Search candidates for the manual match UI. Qishui lyrics come
@@ -516,9 +524,17 @@ final class QishuiLyricsRepository: LyricsRepository {
                 // Publish the real word-timed karaoke so the custom view
                 // scrolls word by word; the line-synced publisher skips
                 // tracks the store already has (see wasSet in
-                // publishLineSyncedKaraokeLyrics).
+                // publishLineSyncedKaraokeLyrics). Prefer the seo_track
+                // cover when the search result had none; the karaoke DTO
+                // published below carries the same cover so the custom view
+                // can show the big album art.
+                let effectiveCover = dto.coverArtURL ?? track.coverURL
                 if let karaoke = karaoke {
-                    KaraokeLyricsStore.shared.set(trackId: query.spotifyTrackId, lyrics: karaoke)
+                    var karaokeWithCover = karaoke
+                    if karaokeWithCover.coverArtURL == nil {
+                        karaokeWithCover.coverArtURL = effectiveCover
+                    }
+                    KaraokeLyricsStore.shared.set(trackId: query.spotifyTrackId, lyrics: karaokeWithCover)
                 }
                 // Prefer the seo_track cover when the search result had none.
                 if dto.coverArtURL == nil, let cover = track.coverURL {
