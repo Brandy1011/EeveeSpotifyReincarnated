@@ -1,9 +1,24 @@
 import SwiftUI
 import MediaPlayer
 
-/// LyricsNow-style custom lyrics view: a large album cover on top (portrait)
-/// or on the left (landscape), title/artist + playback controls below it,
-/// and the lyrics scrolling underneath — over the blurred-cover background.
+/// LyricsNow-style custom lyrics view, replicating the LyricsNow reference
+/// (Brandy's 探故知 screenshots) exactly:
+/// - Portrait: cover top ~50% showing the WHOLE image (scaledToFit — never
+///   cropped, never full-screen), thin white drag handle at the top center
+///   of the cover, title/artist + pause/heart/more row below the cover,
+///   lyrics left-aligned underneath (current line large/bright/bold,
+///   others dim + blurred further from the current line), source badge
+///   (green checkmark + provider name) floating at the bottom.
+/// - Landscape: cover left ~50% width, full height; right column with
+///   title/artist + controls at top, lyrics below, badge bottom-right.
+/// - Background: the SAME cover image, heavily blurred, light and soft.
+///   The cover renders the background at the same time it is the visible
+///   cover. An edge-color gradient (sampled from the cover's edges) sits
+///   underneath as the base/fallback — never a dark placeholder gradient.
+/// - Exit: drag the top-center handle (or the cover/title header) downward.
+///   There is NO ✕ button (removed per Brandy) and NO tap-to-enlarge on the
+///   cover (removed per Brandy; tapping the cover does nothing).
+/// - Tap a lyric line to seek playback to that line's start and play.
 ///
 /// Orientation comes from KaraokeSizeObserver (the hosting controller's real
 /// UIKit frame, updated in viewDidLayoutSubviews) — NOT from a
@@ -19,9 +34,14 @@ struct KaraokeLyricsView: View {
     /// provider's cover URL (KaraokeLyricsDto.coverArtURL) with
     /// AlbumArtLocator as fallback. Shared with the blurred background.
     @StateObject private var coverLoader = KaraokeCoverArtLoader()
-    @State private var showEnlargedCover = false
+    /// Header title/artist, refreshed from Now Playing info with the
+    /// lyrics-lookup capture as fallback (see refreshHeader).
+    @State private var headerTitle: String?
+    @State private var headerArtist: String?
     @ObservedObject var sizeObserver: KaraokeSizeObserver
     private let options = UserDefaults.karaokeOptions
+    /// Refreshes the header title/artist once a second.
+    private let headerTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     init(trackId: String?, lyrics: KaraokeLyricsDto, sizeObserver: KaraokeSizeObserver, onDismiss: @escaping () -> Void) {
         self.onDismiss = onDismiss
@@ -39,12 +59,12 @@ struct KaraokeLyricsView: View {
     private var isLandscape: Bool { screenWidth > screenHeight }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            if KaraokeGlass.isEnabled {
-                KaraokeGlassBackground().ignoresSafeArea()
-            } else {
-                KaraokeBackgroundView(coverLoader: coverLoader)
-            }
+        ZStack {
+            // The blurred-cover background. Always KaraokeBackgroundView —
+            // the Liquid Glass background used to replace it entirely on
+            // iOS 26+ (glass over the underlying player), which is why #35
+            // showed a muddy brown wash instead of the blurred cover.
+            KaraokeBackgroundView(coverLoader: coverLoader)
             if let lyrics = model.lyrics {
                 if isLandscape {
                     landscapeContent(lyrics: lyrics, layouts: model.layouts)
@@ -54,17 +74,12 @@ struct KaraokeLyricsView: View {
                         .id(model.trackId)
                 }
             }
-            closeButton
-                .zIndex(10)
-            if showEnlargedCover, let image = coverLoader.image {
-                enlargedCover(image: image)
-                    .zIndex(20)
-            }
         }
         .preferredColorScheme(.dark)
-        .onAppear { loadCover() }
-        .onChange(of: model.trackId) { _ in loadCover() }
+        .onAppear { loadCover(); refreshHeader() }
+        .onChange(of: model.trackId) { _ in loadCover(); refreshHeader() }
         .onChange(of: model.lyrics?.coverArtURL) { _ in loadCover() }
+        .onReceive(headerTimer) { _ in refreshHeader() }
     }
 
     // MARK: - Layout
@@ -74,7 +89,7 @@ struct KaraokeLyricsView: View {
     /// source badge floating at the bottom.
     private func portraitContent(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout]) -> some View {
         VStack(spacing: 0) {
-            coverView(width: screenWidth, height: screenHeight * 0.5)
+            coverView(width: screenWidth, height: screenHeight * 0.5, isLandscape: false)
             titleRow
                 .gesture(dismissDrag)
             lyricsScroll(lyrics: lyrics, layouts: layouts, width: screenWidth)
@@ -87,7 +102,7 @@ struct KaraokeLyricsView: View {
     /// right, source badge floating at the bottom of the right column.
     private func landscapeContent(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout]) -> some View {
         HStack(spacing: 0) {
-            coverView(width: screenWidth * 0.5, height: screenHeight)
+            coverView(width: screenWidth * 0.5, height: screenHeight, isLandscape: true)
             VStack(spacing: 0) {
                 titleRow
                     .gesture(dismissDrag)
@@ -98,14 +113,16 @@ struct KaraokeLyricsView: View {
         }
     }
 
-    /// The big cover, full-bleed in its area. Tap it to open the enlarged
-    /// preview; swipe down on it to leave the lyrics view.
-    private func coverView(width: CGFloat, height: CGFloat) -> some View {
+    /// The big cover, full-bleed in its area, showing the WHOLE image
+    /// (scaledToFit — never cropped, never full-screen). Tapping it does
+    /// nothing (no enlarge). The drag handle overlays its top center;
+    /// swiping down on the cover leaves the lyrics view.
+    private func coverView(width: CGFloat, height: CGFloat, isLandscape: Bool) -> some View {
         ZStack {
             if let image = coverLoader.image {
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
+                    .scaledToFit()
             } else {
                 Color.white.opacity(0.08)
                 Image(systemName: "music.note")
@@ -115,61 +132,93 @@ struct KaraokeLyricsView: View {
         }
         .frame(width: width, height: height)
         .clipped()
+        // The cover's trailing edge fades into the blurred background
+        // (bottom in portrait, right in landscape) — no hard line.
+        .mask(coverFadeMask(isLandscape: isLandscape))
         .contentShape(Rectangle())
-        .onTapGesture {
-            if coverLoader.image != nil { showEnlargedCover = true }
+        .overlay(alignment: .top) { dragHandleZone }
+        .gesture(dismissDrag)
+    }
+
+    /// Fade mask for the cover's trailing edge: fully opaque until 82%,
+    /// transparent at the edge, so the cover melts into the blurred
+    /// background behind it.
+    private func coverFadeMask(isLandscape: Bool) -> some View {
+        LinearGradient(
+            stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black, location: 0.82),
+                .init(color: .clear, location: 1),
+            ],
+            startPoint: isLandscape ? .leading : .top,
+            endPoint: isLandscape ? .trailing : .bottom
+        )
+    }
+
+    /// Thin white drag handle at the top center of the cover (LyricsNow).
+    /// Dragging it downward dismisses the view — the only exit. The zone
+    /// is full-width and generously tall so the handle is easy to grab.
+    private var dragHandleZone: some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(Color.white.opacity(0.9))
+                .frame(width: 36, height: 5)
+                .padding(.top, 10)
+                .padding(.bottom, 14)
         }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
         .gesture(dismissDrag)
     }
 
     /// Title/artist on the left, pause / heart / more on the right — the
-    /// LyricsNow header row. Title and artist are read from what Spotify
-    /// published for the playing track (the same source CustomLyrics.x.swift
-    /// reads for the lyrics search); the 1 Hz refresh re-reads them so the
-    /// row self-corrects if Now Playing info lags the track change by a
-    /// moment, and keeps the pause icon in step with playback.
+    /// LyricsNow header row. The row is a plain HStack that always renders
+    /// its three buttons; the title/artist text comes from @State refreshed
+    /// by refreshHeader() (Now Playing info first, lyrics-lookup capture
+    /// as fallback), so the row can never be empty even if Now Playing
+    /// info lags the track change. The heart is filled white, as in
+    /// LyricsNow.
     private var titleRow: some View {
-        TimelineView(.periodic(from: .now, by: 1.0)) { _ in
-            let info = MPNowPlayingInfoCenter.default().nowPlayingInfo
-            let title = info?[MPMediaItemPropertyTitle] as? String
-            let artist = info?[MPMediaItemPropertyArtist] as? String
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let title = title, !title.isEmpty {
-                        Text(title)
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                    }
-                    if let artist = artist, !artist.isEmpty {
-                        Text(artist)
-                            .font(.system(size: 16, weight: .regular))
-                            .foregroundColor(.white.opacity(0.7))
-                            .lineLimit(1)
-                    }
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                if let title = headerTitle, !title.isEmpty {
+                    Text(title)
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
                 }
-                Spacer()
-                HStack(spacing: 22) {
-                    Button(action: KaraokeNowPlayingControls.togglePlayPause) {
-                        Image(systemName: KaraokeNowPlayingControls.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundColor(.white)
-                    }
-                    Button(action: KaraokeNowPlayingControls.toggleHeart) {
-                        Image(systemName: "heart")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundColor(.white)
-                    }
-                    Button(action: KaraokeNowPlayingControls.showMore) {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundColor(.white)
-                    }
+                if let artist = headerArtist, !artist.isEmpty {
+                    Text(artist)
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundColor(.white.opacity(0.7))
+                        .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            Spacer()
+            HStack(spacing: 22) {
+                Button(action: KaraokeNowPlayingControls.togglePlayPause) {
+                    Image(systemName: KaraokeNowPlayingControls.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                }
+                Button(action: KaraokeNowPlayingControls.toggleHeart) {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                }
+                Button(action: KaraokeNowPlayingControls.showMore) {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                }
+            }
+            .buttonStyle(.plain)
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
     }
 
     private func lyricsScroll(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout], width: CGFloat) -> some View {
@@ -181,73 +230,61 @@ struct KaraokeLyricsView: View {
                 options: options,
                 currentMs: currentMs,
                 activeLineIndex: activeLineIndex(in: lyrics, at: currentMs),
-                contentWidth: width
+                contentWidth: width,
+                onTapLine: { startMs in KaraokeNowPlayingControls.seek(toMs: startMs) }
             )
         }
+        // Subtle scrim behind the lyrics only, fading in from the top, so
+        // the white lyrics stay readable on the light blurred background
+        // without darkening the whole view.
+        .background(
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0.0), location: 0),
+                    .init(color: Color.black.opacity(0.10), location: 0.25),
+                    .init(color: Color.black.opacity(0.22), location: 1),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 
     /// Which provider the lyrics came from (e.g. "QQ音乐"), as a floating
-    /// pill at the bottom — the LyricsNow source badge. Hidden when the
-    /// lyrics carry no provider name.
+    /// pill at the bottom — the LyricsNow source badge, with its green
+    /// checkmark. Hidden when the lyrics carry no provider name.
     private func sourceBadge(lyrics: KaraokeLyricsDto) -> some View {
         Group {
             if let name = lyrics.providerName, !name.isEmpty {
-                Text(name)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.white.opacity(0.9))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.15))
-                    .clipShape(Capsule())
-                    .padding(.bottom, 18)
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 18, height: 18)
+                        .background(Circle().fill(Color.green))
+                    Text(name)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.white.opacity(0.9))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.3))
+                .clipShape(Capsule())
+                .padding(.bottom, 18)
             }
         }
     }
 
-    /// Full-screen cover preview ("专辑放大"). Tap anywhere to dismiss.
-    private func enlargedCover(image: UIImage) -> some View {
-        ZStack {
-            Color.black.opacity(0.92).ignoresSafeArea()
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .padding(28)
-        }
-        .ignoresSafeArea()
-        .contentShape(Rectangle())
-        .onTapGesture { showEnlargedCover = false }
-    }
-
     // MARK: - Exit
 
-    /// The exit button: a 44pt solid dark circle with a white ✕, top-right
-    /// with safe-area-aware padding, above everything (zIndex 10) so the
-    /// scrolling lyrics can never cover it. The previous chevron on a faint
-    /// 0.12-opacity circle was invisible against the lyrics background.
-    private var closeButton: some View {
-        Button(action: onDismiss) {
-            Image(systemName: "xmark")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundColor(.white)
-                .frame(width: 44, height: 44)
-                .background(
-                    Circle()
-                        .fill(Color.black.opacity(0.55))
-                        .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
-                )
-        }
-        .buttonStyle(.plain)
-        .padding(.top, 12)
-        .padding(.trailing, 16)
-    }
-
-    /// Backup exit: a deliberate downward swipe starting on the cover or
-    /// the title row leaves the view. Attached only to the non-scrolling
-    /// header area so scrolling the lyrics can never dismiss by accident.
+    /// The only exit: a deliberate downward swipe starting on the drag
+    /// handle, the cover, or the title row. Attached only to the header
+    /// area so scrolling the lyrics can never dismiss by accident.
     private var dismissDrag: some Gesture {
         DragGesture()
             .onEnded { value in
-                if value.translation.height > 100 && abs(value.translation.height) > abs(value.translation.width) {
+                if value.translation.height > 60 && abs(value.translation.height) > abs(value.translation.width) {
+                    PlayerHaptics.impact()
                     onDismiss()
                 }
             }
@@ -263,6 +300,24 @@ struct KaraokeLyricsView: View {
             }
         }
         return nil
+    }
+
+    /// Header title/artist: live Now Playing info first; if it is nil or
+    /// stale for this track, the title/artist the lyrics lookup captured
+    /// for this track (V91TrackMetadataCapture). Never clears a value it
+    /// already has, so the row cannot go blank mid-song.
+    private func refreshHeader() {
+        if let info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+            let t = info[MPMediaItemPropertyTitle] as? String
+            let a = info[MPMediaItemPropertyArtist] as? String
+            if let t, !t.isEmpty { headerTitle = t }
+            if let a, !a.isEmpty { headerArtist = a }
+            if headerTitle != nil, headerArtist != nil { return }
+        }
+        if let trackId = model.trackId, capturedTrackId == trackId {
+            if let t = capturedTrackTitle, !t.isEmpty { headerTitle = t }
+            if let a = capturedArtistName, !a.isEmpty { headerArtist = a }
+        }
     }
 
     private func loadCover() {
@@ -281,11 +336,17 @@ private struct KaraokeScrollingLines: View {
     /// column in landscape) — drives line width and re-centering on
     /// rotation. Comes from KaraokeSizeObserver, never a GeometryReader.
     let contentWidth: CGFloat
+    /// Tap-to-seek: called with a line's start timestamp (ms) when the
+    /// user taps that line.
+    let onTapLine: (Int) -> Void
 
     private let horizontalPadding: CGFloat = 24
 
     var body: some View {
-        let alignment = options.textAlignment.horizontalAlignment
+        // LyricsNow: lyrics are left-aligned, every line starting at the
+        // same left margin — not centered (the user's alignment setting is
+        // intentionally not applied here; this view replicates LyricsNow).
+        let alignment: HorizontalAlignment = .leading
         let flip: CGFloat = options.reversedDirection ? -1 : 1
 
         ScrollViewReader { proxy in
@@ -294,16 +355,22 @@ private struct KaraokeScrollingLines: View {
                     Spacer().frame(height: 12)
 
                     ForEach(Array(layouts.enumerated()), id: \.offset) { index, layout in
+                        let distance = activeLineIndex.map { abs(index - $0) } ?? 999
                         KaraokeLineView(
                             layout: layout,
                             currentMs: currentMs,
                             isActiveLine: index == activeLineIndex,
+                            distanceFromActive: distance,
                             availableWidth: max(0, contentWidth - horizontalPadding * 2),
                             alignment: alignment
                         )
                         .id(index)
                         .padding(.horizontal, horizontalPadding)
                         .scaleEffect(x: 1, y: flip)
+                        .onTapGesture {
+                            guard index < lyrics.lines.count else { return }
+                            onTapLine(lyrics.lines[index].startMs)
+                        }
                     }
 
                     KaraokeCreditsFooterView(lyrics: lyrics)

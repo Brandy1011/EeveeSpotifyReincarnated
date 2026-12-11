@@ -25,6 +25,9 @@ enum KaraokeNowPlayingControls {
     @objc private protocol NowPlayingPlaybackControl {
         func setPaused(_ paused: Bool)
         var isPaused: Bool { get }
+        func seekForwardBySeconds(_ seconds: Double)
+        func seekBackwardBySeconds(_ seconds: Double)
+        var seekingAllowed: Bool { get }
     }
 
     static var isPlaying: Bool { KaraokePlaybackTracker.shared.isPlaying() }
@@ -51,6 +54,39 @@ enum KaraokeNowPlayingControls {
         } else {
             writeDebugLog("[Karaoke] heart button not found (SPTNowPlayingHeartButton) — no-op")
         }
+    }
+
+    /// Tap-to-seek: jump playback to an absolute timestamp (a lyric line's
+    /// start) and play from there. The controller only offers relative
+    /// seeks (the same seekForward/BackwardBySeconds the double-tap
+    /// gesture uses), so this steps forward/backward by the delta between
+    /// the target and the tracker's current position, then resumes if the
+    /// player was paused. No absolute-seek selector exists on this
+    /// controller, so the delta step is the only path — it is the same
+    /// mechanism the tweak already uses for ±10s seeks. If the playback
+    /// controller was never captured (PlayerGestures.playback is nil),
+    /// there is no button fallback for an absolute seek, so this is a
+    /// no-op and writes a debug line.
+    static func seek(toMs ms: Int) {
+        PlayerHaptics.impact()
+        guard let object = PlayerGestures.playback else {
+            writeDebugLog("[Karaoke] seek failed: no playback controller captured")
+            return
+        }
+        let player = unsafeBitCast(object, to: NowPlayingPlaybackControl.self)
+        guard player.seekingAllowed else {
+            writeDebugLog("[Karaoke] seek not allowed for this track")
+            return
+        }
+        let current = KaraokePlaybackTracker.shared.currentPositionMs()
+        let deltaSec = Double(ms - current) / 1000.0
+        if deltaSec > 0.05 {
+            player.seekForwardBySeconds(deltaSec)
+        } else if deltaSec < -0.05 {
+            player.seekBackwardBySeconds(-deltaSec)
+        }
+        if player.isPaused { player.setPaused(false) }
+        writeDebugLog("[Karaoke] seek to \(ms)ms (delta \(deltaSec)s)")
     }
 
     static func showMore() {

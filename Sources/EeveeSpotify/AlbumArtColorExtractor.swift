@@ -65,6 +65,51 @@ struct AlbumArtColorExtractor {
         }
     }
 
+    /// Samples the colors along the image's EDGES (top rows, bottom rows,
+    /// left/right columns) for a background gradient. Edge colors match
+    /// what the blurred cover looks like at its borders, so a gradient
+    /// built from them blends seamlessly behind the blurred image — unlike
+    /// dominantColors, which mixes the bold center artwork in and produced
+    /// the muddy brown #35 showed. The brightness filter is deliberately
+    /// looser than dominantColors' (only near-pure black/white are skipped,
+    /// which is usually letterboxing): a bright sky at the top edge SHOULD
+    /// read as a bright top color.
+    static func edgeColors(from image: UIImage) -> (top: UIColor, middle: UIColor, bottom: UIColor)? {
+        guard let pixels = downsampledPixels(image, targetSize: 32) else { return nil }
+        let size = 32
+        func average(_ indices: [Int]) -> UIColor? {
+            var rSum = 0, gSum = 0, bSum = 0, count = 0
+            for i in indices {
+                let (r, g, b, a) = pixels[i]
+                guard a > 200 else { continue }
+                let brightness = (r + g + b) / 3
+                guard brightness > 12 && brightness < 248 else { continue }
+                rSum += r; gSum += g; bSum += b; count += 1
+            }
+            guard count > 0 else { return nil }
+            return UIColor(
+                red: CGFloat(rSum / count) / 255.0,
+                green: CGFloat(gSum / count) / 255.0,
+                blue: CGFloat(bSum / count) / 255.0,
+                alpha: 1.0
+            )
+        }
+        var topIndices: [Int] = []
+        var bottomIndices: [Int] = []
+        var sideIndices: [Int] = []
+        for y in 0..<size {
+            for x in 0..<size {
+                let i = y * size + x
+                if y < 5 { topIndices.append(i) }
+                if y >= size - 5 { bottomIndices.append(i) }
+                if (x < 5 || x >= size - 5) && y >= 5 && y < size - 5 { sideIndices.append(i) }
+            }
+        }
+        guard let top = average(topIndices), let bottom = average(bottomIndices) else { return nil }
+        let middle = average(sideIndices) ?? top
+        return (top: top, middle: middle, bottom: bottom)
+    }
+
     /// Renders the image into a small RGBA buffer and returns each pixel
     /// as (r, g, b, a) in 0...255. Downsampling first keeps this cheap —
     /// we don't need per-pixel precision on a 1000x1000 album art image,
