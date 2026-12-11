@@ -516,6 +516,7 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
     private static func aesECBEncrypt(_ data: Data, key: String) -> Data? {
         let keyData = Data(key.utf8)
         var output = Data(count: data.count + kCCBlockSizeAES128)
+        let outputCount = output.count
         var moved = 0
         let status = output.withUnsafeMutableBytes { outputBuffer in
             data.withUnsafeBytes { inputBuffer in
@@ -526,7 +527,7 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
                         CCOptions(kCCOptionECBMode | kCCOptionPKCS7Padding),
                         keyBuffer.baseAddress, keyData.count, nil,
                         inputBuffer.baseAddress, data.count,
-                        outputBuffer.baseAddress, output.count, &moved
+                        outputBuffer.baseAddress, outputCount, &moved
                     )
                 }
             }
