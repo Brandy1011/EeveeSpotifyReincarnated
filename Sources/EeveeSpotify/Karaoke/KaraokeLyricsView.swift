@@ -131,8 +131,9 @@ struct KaraokeLyricsView: View {
     /// The cover's size from the real image aspect (square until the
     /// image loads). Portrait: width is EXACTLY the screen width —
     /// flush left/right/top, whole image, height follows the aspect.
-    /// Landscape: height is EXACTLY the screen height — flush
-    /// left/top/bottom, whole image, width follows the aspect (capped
+    /// Landscape: height is the screen height minus a 12pt top gap
+    /// (top edge pressed against the screen edge otherwise) — flush
+    /// left/bottom, whole image, width follows the aspect (capped
     /// only if a very wide image would leave no room for lyrics).
     /// No fitted-inside-a-box sizing: a height-bound fit in portrait
     /// (or width-bound in landscape) leaves the cover narrower than
@@ -163,12 +164,19 @@ struct KaraokeLyricsView: View {
     /// title/artist + controls at the top right, lyrics scrolling on the
     /// right, source badge floating at the bottom of the right column.
     private func landscapeContent(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout]) -> some View {
-        // Cover flush on the left, full screen height; the lyrics
-        // column takes exactly the remaining width. Only a very wide
-        // image (width would leave < 240pt for lyrics) scales down,
+        // Cover flush on the left and bottom, with a small top gap:
+        // at exactly screen height the cover's top edge sat pressed
+        // against the screen's top edge and the art's top text looked
+        // clipped (Brandy #49 landscape: 左边封面上边有点压边). The
+        // 12pt gap shows the blurred background above the cover, the
+        // whole image stays visible, and the drag handle (overlay on
+        // the cover's top) moves down with it. The lyrics column
+        // takes exactly the remaining width. Only a very wide image
+        // (width would leave < 240pt for lyrics) scales down further,
         // keeping the whole image visible.
-        var coverWidth = screenHeight / coverAspect
-        var coverHeight = screenHeight
+        let coverTopGap: CGFloat = 12
+        var coverHeight = max(0, screenHeight - coverTopGap)
+        var coverWidth = coverHeight / coverAspect
         let maxCoverWidth = max(0, screenWidth - 240)
         if coverWidth > maxCoverWidth {
             coverWidth = maxCoverWidth
@@ -177,6 +185,7 @@ struct KaraokeLyricsView: View {
         let columnWidth = max(0, screenWidth - coverWidth)
         return HStack(alignment: .top, spacing: 0) {
             coverView(width: coverWidth, height: coverHeight, isLandscape: true)
+                .frame(width: coverWidth, height: screenHeight, alignment: .bottomLeading)
             // The right column is a full-height panel: its scrim
             // background fills the column edge-to-edge (top/bottom/
             // right flush). Safe-area insets pad only the TEXT inside
