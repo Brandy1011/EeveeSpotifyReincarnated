@@ -36,18 +36,32 @@ struct KaraokeLineDto: Codable {
 
     var plainText: String { syllables.plainText }
 
+    /// Wrappable units for the flow layout. Each CJK character is its own
+    /// unit so long Chinese lines (which have no spaces) can wrap between
+    /// characters instead of being one unbreakable "word" clipped at both
+    /// edges — the portrait cut Brandy reported on #38. Latin runs stay
+    /// whole and group by isPartOfWord as before. plainText is unaffected
+    /// (it reads `syllables`, not these units).
     var words: [[KaraokeSyllableDto]] {
         var result: [[KaraokeSyllableDto]] = []
         var current: [KaraokeSyllableDto] = []
+        func flush() {
+            if !current.isEmpty { result.append(current); current = [] }
+        }
         for syllable in syllables {
-            if current.isEmpty || current.last?.isPartOfWord == true {
-                current.append(syllable)
-            } else {
-                result.append(current)
-                current = [syllable]
+            for unit in syllable.wrappableUnits {
+                if unit.isCJK {
+                    flush()
+                    result.append([unit.syllable])
+                } else if current.isEmpty || current.last?.isPartOfWord == true {
+                    current.append(unit.syllable)
+                } else {
+                    flush()
+                    current = [unit.syllable]
+                }
             }
         }
-        if !current.isEmpty { result.append(current) }
+        flush()
         return result
     }
 
@@ -143,5 +157,58 @@ extension String {
     /// already uses (normalizedForMatch in MetingLyricsRepository).
     var simplifiedChinese: String {
         applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? self
+    }
+
+    var containsCJK: Bool { contains { $0.isCJK } }
+}
+
+extension Character {
+    /// Han / Hiragana / Katakana / Hangul / CJK punctuation & fullwidth —
+    /// characters that can break between each other when wrapping.
+    var isCJK: Bool {
+        guard let scalar = unicodeScalars.first, unicodeScalars.count == 1 else { return false }
+        switch scalar.value {
+        case 0x3000...0x30FF,   // CJK symbols/punctuation, Hiragana, Katakana
+             0x3400...0x4DBF,   // Han Extension A
+             0x4E00...0x9FFF,   // Han
+             0xAC00...0xD7AF,   // Hangul syllables
+             0xF900...0xFAFF,   // Han compatibility
+             0xFF00...0xFFEF:   // Fullwidth forms
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+extension KaraokeSyllableDto {
+    /// This syllable split into wrappable units: each CJK character alone,
+    /// consecutive non-CJK characters (including spaces) as one run. Timing
+    /// is copied to every unit; a line-synced whole-line syllable therefore
+    /// lights up together, and per-character karaoke timing is preserved.
+    var wrappableUnits: [(syllable: KaraokeSyllableDto, isCJK: Bool)] {
+        guard text.containsCJK else { return [(self, false)] }
+        var units: [(KaraokeSyllableDto, Bool)] = []
+        var run = ""
+        func flushRun() {
+            if !run.isEmpty {
+                var copy = self
+                copy.text = run
+                units.append((copy, false))
+                run = ""
+            }
+        }
+        for character in text {
+            if character.isCJK {
+                flushRun()
+                var copy = self
+                copy.text = String(character)
+                units.append((copy, true))
+            } else {
+                run.append(character)
+            }
+        }
+        flushRun()
+        return units
     }
 }

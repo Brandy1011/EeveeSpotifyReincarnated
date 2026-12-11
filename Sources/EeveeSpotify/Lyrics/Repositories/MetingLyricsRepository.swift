@@ -153,6 +153,50 @@ class MetingLyricsRepository: LyricsRepository {
         return data
     }
 
+    /// Synchronous GET with extra headers (QQ direct search needs an
+    /// iPhone UA + Referer, which the session defaults don't carry).
+    func fetchData(from url: URL, headers: [String: String]) throws -> Data {
+        var request = URLRequest(url: url)
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        return try perform(request)
+    }
+
+    /// Synchronous POST with a form body (QQ direct lyric fetch).
+    func postForm(to url: URL, fields: [String: String], headers: [String: String]) throws -> Data {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        var components = URLComponents()
+        components.queryItems = fields.map { URLQueryItem(name: $0.key, value: $0.value) }
+        request.httpBody = components.percentEncodedQuery?.data(using: .utf8)
+        return try perform(request)
+    }
+
+    private func perform(_ request: URLRequest) throws -> Data {
+        let semaphore = DispatchSemaphore(value: 0)
+        var data: Data?
+        var error: Error?
+        let task = session.dataTask(with: request) { responseData, _, err in
+            error = err
+            data = responseData
+            semaphore.signal()
+        }
+        try LyricsDownloadHTTP.start(task)
+        try LyricsDownloadHTTP.wait(semaphore, task: task, accepting: [404])
+        if let error = error {
+            throw error
+        }
+        guard let data else {
+            throw LyricsError.decodingError
+        }
+        return data
+    }
+
     private func searchTracks(_ keyword: String) throws -> [MetingTrack] {
         var components = URLComponents(string: Self.metingApiBase)!
         components.queryItems = [
@@ -613,6 +657,7 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
                 songs = try searchSongs(keyword)
             } catch {
                 if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
+                writeDebugLog("[网易云音乐] Seoul search failed for '\(keyword)': \(error)")
                 throw LyricsError.noSuchSong
             }
 
@@ -713,26 +758,21 @@ private struct QQSong: Decodable {
     }
 }
 
-/// Seoul QQ API search response (`GET /search?key=...&pageSize=N`).
-/// `result` is 100 on success; anything else means the search failed.
-private struct SeoulQQSearchResponse: Decodable {
-    var result: Int
-    var data: SeoulQQSearchData
+/// QQ direct search response (`shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp`,
+/// the endpoint the Seoul server used, now called straight from the phone
+/// in China — the Seoul middleman is unreachable from there, which is why
+/// every song fell through to Kugou). Songs live at data.song.list.
+private struct QQDirectSearchResponse: Decodable {
+    var code: Int?
+    var data: QQDirectSearchData
 }
 
-private struct SeoulQQSearchData: Decodable {
+private struct QQDirectSearchData: Decodable {
+    var song: QQDirectSearchSong
+}
+
+private struct QQDirectSearchSong: Decodable {
     var list: [QQSong]
-}
-
-/// Seoul QQ API lyric response (`GET /lyric?songmid=...`).
-/// `data.lyric` is the full LRC text.
-private struct SeoulQQLyricResponse: Decodable {
-    var result: Int
-    var data: SeoulQQLyricData
-}
-
-private struct SeoulQQLyricData: Decodable {
-    var lyric: String
 }
 
 /// QQ Music lyrics + cover art. This is the DEFAULT lyrics provider.
@@ -755,51 +795,86 @@ final class QQMusicLyricsRepository: LyricsRepository {
 
     private init() {}
 
-    /// Search via the Seoul QQ API (`GET /search?key=...&pageSize=10`).
-    /// A non-100 `result` means the search itself failed, which is
-    /// treated as no match so the chain falls through to NetEase.
+    private static let qqHeaders = [
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        "Referer": "https://y.qq.com/",
+    ]
+
+    /// Search QQ directly (`shc.y.qq.com` H5 search, t=0) from the phone.
+    /// No Seoul middleman: QQ is a Chinese service and the phone is in
+    /// China, so this connects directly where Seoul could not be reached.
     private func searchSongs(_ keyword: String) throws -> [QQSong] {
-        var components = URLComponents(string: SeoulLyricsServer.qqBase + "/search")!
+        var components = URLComponents(string: "https://shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp")!
         components.queryItems = [
-            URLQueryItem(name: "key", value: keyword),
-            URLQueryItem(name: "pageSize", value: "10"),
+            URLQueryItem(name: "_", value: String(Int(Date().timeIntervalSince1970 * 1000))),
+            URLQueryItem(name: "g_tk", value: "1037878909"),
+            URLQueryItem(name: "uin", value: "1804681355"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "inCharset", value: "utf-8"),
+            URLQueryItem(name: "outCharset", value: "utf-8"),
+            URLQueryItem(name: "notice", value: "0"),
+            URLQueryItem(name: "platform", value: "h5"),
+            URLQueryItem(name: "needNewCode", value: "1"),
+            URLQueryItem(name: "zhidaqu", value: "1"),
+            URLQueryItem(name: "catZhida", value: "1"),
+            URLQueryItem(name: "t", value: "0"),
+            URLQueryItem(name: "flag", value: "1"),
+            URLQueryItem(name: "ie", value: "utf-8"),
+            URLQueryItem(name: "sem", value: ""),
+            URLQueryItem(name: "aggr", value: "0"),
+            URLQueryItem(name: "perpage", value: "10"),
+            URLQueryItem(name: "n", value: "10"),
+            URLQueryItem(name: "p", value: "1"),
+            URLQueryItem(name: "remoteplace", value: "txt.mqq.all"),
+            URLQueryItem(name: "w", value: keyword),
         ]
         guard let url = components.url else {
             throw LyricsError.decodingError
         }
 
-        let data = try meting.fetchData(from: url)
+        let data = try meting.fetchData(from: url, headers: Self.qqHeaders)
         do {
-            let response = try JSONDecoder().decode(SeoulQQSearchResponse.self, from: data)
-            guard response.result == 100 else {
-                writeDebugLog("[QQ音乐] Seoul search result=\(response.result) for '\(keyword)'")
-                throw LyricsError.noSuchSong
-            }
-            return response.data.list
-        } catch let error as LyricsError {
-            throw error
+            let response = try JSONDecoder().decode(QQDirectSearchResponse.self, from: data)
+            return response.data.song.list
         } catch {
             let bodyText = String(data: data, encoding: .utf8) ?? "<non-utf8>"
-            writeDebugLog("[QQ音乐] Search decode error for '\(keyword)': \(error). Body: \(bodyText.prefix(300))")
+            writeDebugLog("[QQ音乐] Direct search decode error for '\(keyword)': \(error). Body: \(bodyText.prefix(300))")
             throw LyricsError.decodingError
         }
     }
 
-    /// LRC text for a QQ songmid via the Seoul QQ API
-    /// (`GET /lyric?songmid=...`). A non-100 `result` is no lyrics.
-    private func seoulQQLyricsText(songmid: String) throws -> String {
-        var components = URLComponents(string: SeoulLyricsServer.qqBase + "/lyric")!
-        components.queryItems = [URLQueryItem(name: "songmid", value: songmid)]
-        guard let url = components.url else {
+    /// LRC text for a QQ songmid, fetched directly from QQ
+    /// (`c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg`). The response
+    /// is `MusicJsonCallback({...})` wrapping JSON whose `lyric` field is
+    /// base64 LRC text.
+    private func directQQLyricsText(songmid: String) throws -> String {
+        let url = URL(string: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")!
+        let data = try meting.postForm(
+            to: url,
+            fields: [
+                "songmid": songmid,
+                "pcachetime": String(Int(Date().timeIntervalSince1970 * 1000)),
+                "g_tk": "5381",
+                "format": "json",
+            ],
+            headers: Self.qqHeaders
+        )
+        guard var text = String(data: data, encoding: .utf8) else {
             throw LyricsError.decodingError
         }
-
-        let data = try meting.fetchData(from: url)
-        let response = try JSONDecoder().decode(SeoulQQLyricResponse.self, from: data)
-        guard response.result == 100 else {
+        if text.hasPrefix("MusicJsonCallback(") {
+            text = String(text.dropFirst("MusicJsonCallback(".count))
+            if text.hasSuffix(")") { text = String(text.dropLast()) }
+        }
+        guard let jsonData = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+              let base64 = object["lyric"] as? String,
+              let lyricData = Data(base64Encoded: base64),
+              let lyric = String(data: lyricData, encoding: .utf8),
+              !lyric.isEmpty else {
             throw LyricsError.noSuchSong
         }
-        return response.data.lyric
+        return lyric
     }
 
     /// Best match for the requested track. BOTH title and artist must
@@ -850,7 +925,7 @@ final class QQMusicLyricsRepository: LyricsRepository {
     /// Lyrics for a known QQ songmid (used by the manual match override).
     /// Fetches the LRC via the Seoul QQ API directly, no search.
     func lyricsForSongmid(_ songmid: String) throws -> LyricsDto {
-        let (lines, timeSynced) = meting.parseLRC(try seoulQQLyricsText(songmid: songmid))
+        let (lines, timeSynced) = meting.parseLRC(try directQQLyricsText(songmid: songmid))
         guard !lines.isEmpty else {
             throw LyricsError.noSuchSong
         }
@@ -895,6 +970,7 @@ final class QQMusicLyricsRepository: LyricsRepository {
                 songs = try searchSongs(keyword)
             } catch {
                 if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
+                writeDebugLog("[QQ音乐] Direct search failed for '\(keyword)': \(error)")
                 throw LyricsError.noSuchSong
             }
 
@@ -914,7 +990,7 @@ final class QQMusicLyricsRepository: LyricsRepository {
                 continue
             }
 
-            let (lines, timeSynced) = meting.parseLRC(try seoulQQLyricsText(songmid: song.songmid))
+            let (lines, timeSynced) = meting.parseLRC(try directQQLyricsText(songmid: song.songmid))
             guard !lines.isEmpty else {
                 throw LyricsError.noSuchSong
             }

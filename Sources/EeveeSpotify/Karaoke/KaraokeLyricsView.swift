@@ -159,14 +159,17 @@ struct KaraokeLyricsView: View {
         .gesture(dismissDrag)
     }
 
-    /// Fade mask for the cover's trailing edge: fully opaque until 82%,
-    /// transparent at the edge, so the cover melts into the blurred
-    /// background behind it.
+    /// Fade mask for the cover's trailing edge. Portrait melts the bottom
+    /// into the background (opaque until 82%). Landscape must keep the
+    /// WHOLE cover visible (Brandy #38: the right side looked cropped):
+    /// the fitted square image is narrower than its frame, so an 82% fade
+    /// starts inside the image and eats its right portion. Landscape
+    /// therefore only softens the very edge (opaque until 94%).
     private func coverFadeMask(isLandscape: Bool) -> some View {
         LinearGradient(
             stops: [
                 .init(color: .black, location: 0),
-                .init(color: .black, location: 0.82),
+                .init(color: .black, location: isLandscape ? 0.94 : 0.82),
                 .init(color: .clear, location: 1),
             ],
             startPoint: isLandscape ? .leading : .top,

@@ -43,12 +43,18 @@ struct KaraokeLineView: View {
         return min(9, CGFloat(UserDefaults.karaokeOptions.blurIntensity) + CGFloat(distanceFromActive) * 2.0)
     }
 
+    /// CJK lines wrap between characters with no inter-character gap
+    /// (LyricsNow look); Latin lines keep word spacing.
+    private var hasCJK: Bool {
+        layout.words.contains { word in word.contains { $0.text.containsCJK } }
+    }
+
     var body: some View {
         // maxWidth is the authoritative wrap width: the flow layout must
         // wrap at availableWidth even when SwiftUI's proposal arrives as
         // nil/infinite (ScrollView measurement), otherwise long lines stay
         // on one row and get clipped at the right edge (the #36 cut).
-        KaraokeFlowLayout(spacing: 8, alignment: alignment, maxWidth: availableWidth) {
+        KaraokeFlowLayout(spacing: hasCJK ? 0 : 8, alignment: alignment, maxWidth: availableWidth) {
             ForEach(Array(layout.words.enumerated()), id: \.offset) { _, word in
                 KaraokeWordView(syllables: word, currentMs: currentMs, isActiveLine: isActiveLine, isRTL: layout.isRTL, fontSize: fontSize)
             }

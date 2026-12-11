@@ -41,9 +41,13 @@ struct LyricsDto {
             }
             lyricsData.lines = sortedLines.map { line in
                 LyricsLine.with {
+                    // Traditional → Simplified everywhere lyrics display
+                    // (Brandy: the native player line still showed 繁体
+                    // because conversion only ran in the custom view).
+                    let simplified = line.content.simplifiedChinese
                     $0.content = shouldRomanize
-                        ? LyricsRomanization.romanizeLine(line.content, japanese: japanese)
-                        : line.content
+                        ? LyricsRomanization.romanizeLine(simplified, japanese: japanese)
+                        : simplified
                     $0.offsetMs = Int32(line.offsetMs ?? 0)
                 }
             }
