@@ -166,4 +166,161 @@ func activateKaraokeHooks() {
     }
 
     activateKaraokeFooterButton()
+
+    // Native player word sweep: only when Spotify's lyrics preview
+    // view class exists on this build.
+    if NSClassFromString(KaraokePlayerSweepHook.targetName) != nil {
+        KaraokePlayerSweepGroup().activate()
+        writeDebugLog("[Karaoke] player sweep hook activated")
+    } else {
+        writeDebugLog("[Karaoke] player sweep skipped: CanvasNowPlayingLyricsView missing")
+    }
+}
+
+// MARK: - Native player single-line karaoke sweep
+//
+// Brandy: the Now Playing lyric line should sweep word by word
+// (卡拉ok滚动字幕), using REAL word timing only. Spotify's lyrics
+// preview view class is known (CanvasNowPlayingLyricsView, already
+// hooked by PlayerDeclutter), but its internal label structure is not.
+// So this is deliberately conservative: it only recolours a UILabel
+// whose text EXACTLY equals the current word-timed line (Simplified),
+// painting sung syllables full white and unsung ones dimmed, driven by
+// the playback tracker position. No exact match = no touch, so a
+// different internal layout degrades to today's plain line, never to a
+// broken player. Line-only lyrics (Kugou fallback) never sweep.
+
+struct KaraokePlayerSweepGroup: HookGroup {}
+
+class KaraokePlayerSweepHook: ClassHook<UIView> {
+    typealias Group = KaraokePlayerSweepGroup
+    static let targetName = "_TtC17Canvas_CommonImpl26CanvasNowPlayingLyricsView"
+
+    func layoutSubviews() {
+        orig.layoutSubviews()
+        KaraokePlayerSweep.shared.register(target)
+    }
+
+    func didMoveToWindow() {
+        orig.didMoveToWindow()
+        if target.window != nil {
+            KaraokePlayerSweep.shared.register(target)
+        }
+    }
+}
+
+final class KaraokePlayerSweep {
+    static let shared = KaraokePlayerSweep()
+
+    private var views: [WeakView] = []
+    private var timer: Timer?
+    private var lastSungCount: [ObjectIdentifier: Int] = [:]
+    private var didLogApply = false
+    private var didLogLabels = false
+
+    private final class WeakView {
+        weak var view: UIView?
+        init(_ view: UIView) { self.view = view }
+    }
+
+    func register(_ view: UIView) {
+        DispatchQueue.main.async {
+            self.views.removeAll { $0.view == nil }
+            if !self.views.contains(where: { $0.view === view }) {
+                self.views.append(WeakView(view))
+            }
+            if self.timer == nil {
+                let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+                    self?.tick()
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                self.timer = timer
+            }
+        }
+    }
+
+    private func labels(in view: UIView) -> [UILabel] {
+        var result: [UILabel] = []
+        for subview in view.subviews {
+            if let label = subview as? UILabel {
+                result.append(label)
+            }
+            result.append(contentsOf: labels(in: subview))
+        }
+        return result
+    }
+
+    private func tick() {
+        views.removeAll { $0.view == nil }
+        guard !views.isEmpty,
+              let trackId = KaraokePlaybackTracker.shared.currentTrackId(),
+              let lyrics = KaraokeLyricsStore.shared.lyrics(forTrackId: trackId),
+              !lyrics.lines.isEmpty else { return }
+
+        let positionMs = KaraokePlaybackTracker.shared.currentPositionMs()
+        guard let line = lyrics.lines.last(where: { positionMs >= $0.startMs }) else { return }
+        // Only real word timing sweeps: a line-synced DTO has one
+        // whole-line syllable, which would light up all at once.
+        guard line.syllables.count > 1 else { return }
+
+        // Build the Simplified plain text with each syllable's range,
+        // mirroring KaraokeSyllableDto.plainText spacing.
+        var plain = ""
+        var ranges: [(range: NSRange, endMs: Int)] = []
+        var previousIsPartOfWord = false
+        for syllable in line.syllables {
+            if !plain.isEmpty && !previousIsPartOfWord {
+                plain += " "
+            }
+            let text = syllable.text.simplifiedChinese
+            let location = (plain as NSString).length
+            plain += text
+            ranges.append((NSRange(location: location, length: (text as NSString).length), syllable.endMs))
+            previousIsPartOfWord = syllable.isPartOfWord
+        }
+        let targetText = plain.trimmingCharacters(in: .whitespaces)
+        guard !targetText.isEmpty else { return }
+        let sungCount = ranges.filter { positionMs >= $0.endMs }.count
+
+        for weakView in views {
+            guard let view = weakView.view, view.window != nil, !view.isHidden else { continue }
+            let allLabels = labels(in: view)
+            if !didLogLabels {
+                didLogLabels = true
+                let texts = allLabels.map { "'\($0.text ?? "")'" }.joined(separator: ", ")
+                writeDebugLog("[Karaoke] player sweep: \(allLabels.count) labels in lyrics preview: \(texts)")
+            }
+            for label in allLabels {
+                guard let labelText = label.text,
+                      labelText.trimmingCharacters(in: .whitespaces) == targetText else { continue }
+                let key = ObjectIdentifier(label)
+                if lastSungCount[key] == sungCount { continue }
+                lastSungCount[key] = sungCount
+
+                let attributed = NSMutableAttributedString(
+                    string: labelText,
+                    attributes: [
+                        .font: label.font as Any,
+                        .foregroundColor: UIColor.white.withAlphaComponent(0.45),
+                    ]
+                )
+                // Ranges were built on the untrimmed plain text; the
+                // label matched after trimming, so shift by any leading
+                // whitespace the plain text had.
+                let leading = plain.count - plain.drop(while: { $0 == " " }).count
+                for (range, endMs) in ranges where positionMs >= endMs {
+                    let shifted = NSRange(location: range.location - leading, length: range.length)
+                    if shifted.location >= 0,
+                       shifted.location + shifted.length <= (labelText as NSString).length {
+                        attributed.addAttribute(.foregroundColor, value: UIColor.white, range: shifted)
+                    }
+                }
+                label.attributedText = attributed
+                if !didLogApply {
+                    didLogApply = true
+                    writeDebugLog("[Karaoke] player sweep applied to '\(targetText)' (\(sungCount)/\(ranges.count) syllables sung)")
+                }
+            }
+        }
+    }
 }

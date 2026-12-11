@@ -110,33 +110,57 @@ struct KaraokeLyricsView: View {
     /// Portrait (LyricsNow): big cover across the top (~50% of the height),
     /// title/artist + controls row below it, lyrics scrolling underneath,
     /// source badge floating at the bottom.
+    /// The cover's fitted size inside a max box, from the real image
+    /// aspect (square until the image loads). The cover FRAME is exactly
+    /// this size, so the image edges ARE the frame edges — flush with
+    /// the screen edge, no pale strip on one side and crop on the other
+    /// (Brandy #41: 你找不到边吗). Whole image, never cropped.
+    private func fittedCoverSize(maxWidth: CGFloat, maxHeight: CGFloat) -> CGSize {
+        let imageSize = coverLoader.image?.size ?? CGSize(width: 1, height: 1)
+        let scale = min(maxWidth / max(imageSize.width, 1), maxHeight / max(imageSize.height, 1))
+        return CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+    }
+
     private func portraitContent(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout]) -> some View {
-        VStack(spacing: 0) {
-            coverView(width: screenWidth, height: screenHeight * 0.5, isLandscape: false)
+        // Cover flush full-width at the top: frame = fitted image size,
+        // left-aligned in the stack so its left/right/top edges are the
+        // screen edges. Title row and lyrics share the same width.
+        let cover = fittedCoverSize(maxWidth: screenWidth, maxHeight: screenHeight * 0.55)
+        return VStack(alignment: .leading, spacing: 0) {
+            coverView(width: cover.width, height: cover.height, isLandscape: false)
             titleRow
+                .frame(width: screenWidth)
                 .gesture(dismissDrag)
             lyricsScroll(lyrics: lyrics, layouts: layouts, width: screenWidth)
+                .frame(width: screenWidth)
                 .padding(.bottom, safeInsets.bottom)
                 .overlay(alignment: .bottom) { sourceBadge(lyrics: lyrics) }
         }
+        .frame(width: screenWidth, height: screenHeight, alignment: .topLeading)
     }
 
     /// Landscape (LyricsNow): big cover on the left (~50% of the width),
     /// title/artist + controls at the top right, lyrics scrolling on the
     /// right, source badge floating at the bottom of the right column.
     private func landscapeContent(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout]) -> some View {
-        HStack(spacing: 0) {
-            coverView(width: screenWidth * 0.5, height: screenHeight, isLandscape: true)
+        // Cover flush on the left: frame = fitted image size inside the
+        // left half, so its left/top/bottom edges are the screen edges.
+        // The lyrics column takes exactly the remaining width.
+        let cover = fittedCoverSize(maxWidth: screenWidth * 0.5, maxHeight: screenHeight)
+        let columnWidth = max(0, screenWidth - cover.width)
+        return HStack(alignment: .top, spacing: 0) {
+            coverView(width: cover.width, height: cover.height, isLandscape: true)
             VStack(spacing: 0) {
                 titleRow
                     .gesture(dismissDrag)
-                lyricsScroll(lyrics: lyrics, layouts: layouts, width: screenWidth * 0.5 - safeInsets.right)
+                lyricsScroll(lyrics: lyrics, layouts: layouts, width: columnWidth - safeInsets.right)
                     .padding(.bottom, safeInsets.bottom)
                     .overlay(alignment: .bottom) { sourceBadge(lyrics: lyrics) }
             }
             .padding(.trailing, safeInsets.right)
-            .frame(width: screenWidth * 0.5)
+            .frame(width: columnWidth)
         }
+        .frame(width: screenWidth, height: screenHeight, alignment: .topLeading)
     }
 
     /// The big cover, full-bleed in its area, showing the WHOLE image
@@ -169,35 +193,17 @@ struct KaraokeLyricsView: View {
         .gesture(dismissDrag)
     }
 
-    /// Fade mask for the cover's trailing edge, computed from the FITTED
-    /// IMAGE rect inside its frame (not the frame itself): the last 14%
-    /// of the image melts gradually into the blurred background. Frame-
-    /// relative stops either ate the cover (82% in landscape, #38) or
-    /// left a harsh hard edge (94%, #39: 封面边缘生硬过渡，没有融为一体).
-    /// Image-relative stops keep the whole cover recognisable while the
-    /// edge itself dissolves into the same-image background.
+    /// Fade mask for the cover's trailing edge. The cover frame is now
+    /// exactly the fitted image size, so the last 14% of the frame is
+    /// the last 14% of the image: it melts gradually into the blurred
+    /// background (bottom in portrait, right in landscape) with no hard
+    /// line and no eaten cover.
     private func coverFadeMask(width: CGFloat, height: CGFloat, isLandscape: Bool) -> some View {
-        let imageSize = coverLoader.image?.size ?? CGSize(width: 1, height: 1)
-        let scale = min(width / max(imageSize.width, 1), height / max(imageSize.height, 1))
-        let fittedWidth = imageSize.width * scale
-        let fittedHeight = imageSize.height * scale
-        let fadeFraction: CGFloat = 0.14
-        let start: CGFloat
-        let end: CGFloat
-        if isLandscape {
-            let imageRight = (width + fittedWidth) / 2
-            start = max(0, (imageRight - fittedWidth * fadeFraction) / width)
-            end = min(1, imageRight / width)
-        } else {
-            let imageBottom = (height + fittedHeight) / 2
-            start = max(0, (imageBottom - fittedHeight * fadeFraction) / height)
-            end = min(1, imageBottom / height)
-        }
-        return LinearGradient(
+        LinearGradient(
             stops: [
                 .init(color: .black, location: 0),
-                .init(color: .black, location: start),
-                .init(color: .clear, location: end),
+                .init(color: .black, location: 0.86),
+                .init(color: .clear, location: 1),
             ],
             startPoint: isLandscape ? .leading : .top,
             endPoint: isLandscape ? .trailing : .bottom
@@ -242,14 +248,14 @@ struct KaraokeLyricsView: View {
                     Text(title)
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
                         .lineLimit(1)
                 }
                 if let artist = headerArtist, !artist.isEmpty {
                     Text(artist)
                         .font(.system(size: 16, weight: .regular))
                         .foregroundColor(.white.opacity(0.85))
-                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
                         .lineLimit(1)
                 }
             }
@@ -259,21 +265,21 @@ struct KaraokeLyricsView: View {
                     Image(systemName: KaraokeNowPlayingControls.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
                 Button(action: KaraokeNowPlayingControls.toggleHeart) {
                     Image(systemName: "heart.fill")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
                 Button(action: KaraokeNowPlayingControls.showMore) {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
             }
@@ -384,7 +390,10 @@ struct KaraokeLyricsView: View {
             if let a, !a.isEmpty { headerArtist = a.simplifiedChinese }
             if headerTitle != nil, headerArtist != nil { return }
         }
-        if let trackId = model.trackId, capturedTrackId == trackId {
+        // Captured metadata: exact track match, or no track id known yet
+        // (first open before the observer reports one) — the capture is
+        // then the only header source and the row must not stay blank.
+        if model.trackId == nil || capturedTrackId == model.trackId {
             if let t = capturedTrackTitle, !t.isEmpty { headerTitle = t.simplifiedChinese }
             if let a = capturedArtistName, !a.isEmpty { headerArtist = a.simplifiedChinese }
         }
@@ -410,7 +419,7 @@ private struct KaraokeScrollingLines: View {
     /// user taps that line.
     let onTapLine: (Int) -> Void
 
-    private let horizontalPadding: CGFloat = 24
+    private let horizontalPadding: CGFloat = 20
 
     var body: some View {
         // Alignment follows the user's setting (left/center/right) —

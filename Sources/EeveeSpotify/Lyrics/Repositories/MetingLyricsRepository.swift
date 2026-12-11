@@ -483,6 +483,13 @@ private struct NetEaseDetailResponse: Decodable {
     var songs: [NetEaseSong]
 }
 
+/// NetEase eapi lyric/v1 response. `yrc.lyric` carries REAL word-level
+/// timing (verified 2026-12-11, 青花瓷 id 185811): JSON credit lines
+/// first, then `[lineStart,lineDuration](wordStart,wordDur,0)word...`.
+private struct NetEaseYrcResponse: Decodable {
+    var yrc: NetEaseLrc?
+}
+
 /// NetEase Cloud Music lyrics + cover art, DIRECT from the phone
 /// (Brandy 2026-12-11: no lyrics server). Search uses NetEase's eapi
 /// cloudsearch with its AES-ECB encrypted `params` (the response is
@@ -636,6 +643,96 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
         return lyric
     }
 
+    /// Parses YRC text into line DTOs plus a word-timed karaoke DTO.
+    /// Credit lines (JSON objects) are skipped. Word timing is REAL
+    /// (absolute ms from NetEase) — never averaged from a line duration.
+    private func parseYRC(_ content: String) -> (lines: [LyricsLineDto], karaoke: KaraokeLyricsDto?) {
+        let linePattern = #"\[(\d+),(\d+)\]"#
+        let wordPattern = #"\((\d+),(\d+),\d+\)([^(]*)"#
+        guard let lineRegex = try? NSRegularExpression(pattern: linePattern),
+              let wordRegex = try? NSRegularExpression(pattern: wordPattern) else {
+            return ([], nil)
+        }
+
+        var lines: [LyricsLineDto] = []
+        var karaokeLines: [KaraokeLineDto] = []
+
+        for rawLine in content.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("[") else { continue }
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+            guard let lineMatch = lineRegex.firstMatch(in: line, range: fullRange),
+                  lineMatch.range.location == 0 else { continue }
+            let lineStart = Int(nsLine.substring(with: lineMatch.range(at: 1))) ?? 0
+            let lineDuration = Int(nsLine.substring(with: lineMatch.range(at: 2))) ?? 0
+
+            var syllables: [KaraokeSyllableDto] = []
+            for match in wordRegex.matches(in: line, range: fullRange) {
+                let start = Int(nsLine.substring(with: match.range(at: 1))) ?? lineStart
+                let duration = Int(nsLine.substring(with: match.range(at: 2))) ?? 0
+                let text = nsLine.substring(with: match.range(at: 3))
+                guard !text.isEmpty else { continue }
+                syllables.append(KaraokeSyllableDto(
+                    text: text,
+                    startMs: start,
+                    endMs: max(start + duration, start + 1),
+                    // A trailing space ends the word; otherwise glue to
+                    // the next syllable (Chinese lines have no spaces).
+                    isPartOfWord: !text.hasSuffix(" ")
+                ))
+            }
+            guard !syllables.isEmpty else { continue }
+            if var last = syllables.last {
+                last.isPartOfWord = false
+                syllables[syllables.count - 1] = last
+            }
+
+            let lineText = syllables.map(\.text).joined()
+                .trimmingCharacters(in: .whitespaces)
+            guard !lineText.isEmpty else { continue }
+            lines.append(LyricsLineDto(content: lineText.lyricsNoteIfEmpty, offsetMs: lineStart))
+            karaokeLines.append(KaraokeLineDto(
+                syllables: syllables,
+                startMs: lineStart,
+                endMs: max(lineStart + lineDuration, syllables.map(\.endMs).max() ?? lineStart)
+            ))
+        }
+
+        lines.sort { ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0) }
+        karaokeLines.sort { $0.startMs < $1.startMs }
+        guard !lines.isEmpty, !karaokeLines.isEmpty else { return ([], nil) }
+        let karaoke = KaraokeLyricsDto(
+            lines: karaokeLines, songWriters: [], providerCode: nil, providerName: "网易云音乐"
+        )
+        return (lines, karaoke)
+    }
+
+    /// Word-timed YRC for a NetEase song id via eapi lyric/v1.
+    /// Throws noSuchSong when the song has no YRC (line-only songs do
+    /// NOT count as a hit under Brandy's word-first rule).
+    private func directWordLyrics(songId: Int) throws -> (lines: [LyricsLineDto], karaoke: KaraokeLyricsDto) {
+        guard let params = eapiParams(
+                urlPath: "/api/song/lyric/v1",
+                object: ["id": songId, "lv": 0, "kv": 0, "tv": 0, "yv": 0]
+              ),
+              let url = URL(string: "https://interface.music.163.com/eapi/song/lyric/v1") else {
+            throw LyricsError.decodingError
+        }
+        let data = try postForm(to: url, fields: ["params": params], headers: Self.neteaseHeaders)
+        guard let response = try? JSONDecoder().decode(NetEaseYrcResponse.self, from: data),
+              let yrc = response.yrc?.lyric, !yrc.isEmpty else {
+            writeDebugLog("[网易云音乐] No YRC word lyrics for song \(songId) (\(data.count) bytes)")
+            throw LyricsError.noSuchSong
+        }
+        let (lines, karaoke) = parseYRC(yrc)
+        guard let karaoke, !lines.isEmpty else {
+            writeDebugLog("[网易云音乐] YRC for song \(songId) parsed to no word lines")
+            throw LyricsError.noSuchSong
+        }
+        return (lines, karaoke)
+    }
+
     /// Album cover URL for a NetEase song id via the legacy detail
     /// endpoint. Best effort: nil when it fails.
     private func directCoverURL(songId: Int) -> String? {
@@ -649,25 +746,33 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
         return response.songs.first?.coverURL
     }
 
-    /// Lyrics for one matched NetEase song.
-    private func lyrics(for song: NetEaseSong) throws -> LyricsDto {
-        let (lines, timeSynced) = parseLRC(try directLyricsText(songId: song.id))
-        guard !lines.isEmpty else {
-            throw LyricsError.noSuchSong
+    /// Word-timed lyrics for one matched NetEase song (YRC only — a
+    /// line-only NetEase result is not a hit and falls through to
+    /// Kugou). Publishes the karaoke DTO for the custom view.
+    private func lyrics(for song: NetEaseSong, spotifyTrackId: String) throws -> LyricsDto {
+        let (lines, karaoke) = try directWordLyrics(songId: song.id)
+        let cover = song.coverURL ?? directCoverURL(songId: song.id)
+        var karaokeWithCover = karaoke
+        if karaokeWithCover.coverArtURL == nil {
+            karaokeWithCover.coverArtURL = cover
         }
+        KaraokeLyricsStore.shared.set(trackId: spotifyTrackId, lyrics: karaokeWithCover)
+        writeDebugLog("[网易云音乐] YRC word lyrics for '\(song.name)' (\(lines.count) lines)")
 
         return LyricsDto(
             lines: lines,
-            timeSynced: timeSynced,
+            timeSynced: true,
             romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
             providerCredit: "网易云音乐",
-            coverArtURL: song.coverURL ?? directCoverURL(songId: song.id)
+            coverArtURL: cover
         )
     }
 
     /// Search candidates for the manual match UI. The candidate id is the
     /// NetEase song id; `lyricsForTrackId` below resolves it directly.
-    /// Line-timed only, so hasWordTiming is false here.
+    /// NetEase serves YRC word timing for most songs, so candidates sort
+    /// with the word-timed group; the manual fetch falls back to LRC
+    /// when a chosen song turns out to have no YRC.
     override func searchCandidates(keyword: String) throws -> [ManualMatchCandidate] {
         let songs = try searchSongs(keyword)
         return songs.map { song in
@@ -676,16 +781,32 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
                 providerTrackId: String(song.id),
                 title: song.name,
                 artist: song.artistNames,
-                hasWordTiming: false
+                hasWordTiming: true
             )
         }
     }
 
-    /// Lyrics for a known NetEase song id (used by the manual match
-    /// override). The id is the NetEase song id from `searchCandidates`.
-    override func lyricsForTrackId(_ id: String) throws -> LyricsDto {
+    /// Lyrics for a known NetEase song id (manual match override).
+    /// YRC word timing first, published for the custom view; LRC only
+    /// when the user-picked song has no YRC (manual choice wins).
+    func lyricsForTrackId(_ id: String, spotifyTrackId: String) throws -> LyricsDto {
         guard let songId = Int(id) else {
             throw LyricsError.noSuchSong
+        }
+        let cover = directCoverURL(songId: songId)
+        if let (lines, karaoke) = try? directWordLyrics(songId: songId) {
+            var karaokeWithCover = karaoke
+            if karaokeWithCover.coverArtURL == nil {
+                karaokeWithCover.coverArtURL = cover
+            }
+            KaraokeLyricsStore.shared.set(trackId: spotifyTrackId, lyrics: karaokeWithCover)
+            return LyricsDto(
+                lines: lines,
+                timeSynced: true,
+                romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+                providerCredit: "网易云音乐",
+                coverArtURL: cover
+            )
         }
         let (lines, timeSynced) = parseLRC(try directLyricsText(songId: songId))
         guard !lines.isEmpty else {
@@ -696,8 +817,12 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
             timeSynced: timeSynced,
             romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
             providerCredit: "网易云音乐",
-            coverArtURL: directCoverURL(songId: songId)
+            coverArtURL: cover
         )
+    }
+
+    override func lyricsForTrackId(_ id: String) throws -> LyricsDto {
+        try lyricsForTrackId(id, spotifyTrackId: "")
     }
 
     /// Direct search + match + lyric. Throws noSuchSong on a miss.
@@ -736,7 +861,7 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
                 continue
             }
 
-            return try lyrics(for: song)
+            return try lyrics(for: song, spotifyTrackId: query.spotifyTrackId)
         }
 
         throw LyricsError.noSuchSong
@@ -1217,14 +1342,19 @@ final class QQMusicLyricsRepository: LyricsRepository {
     }
 
     func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
-        do {
-            return try qqLyrics(query)
-        } catch LyricsError.noSuchSong {
-            // QQ Music has no match (or its search is unreachable from this
-            // network) — fall back to NetEase for this track so Chinese
-            // lyrics still load. The credit names the platform that supplied them.
-            writeDebugLog("[QQ音乐] No QQ match for '\(query.title)' / '\(query.primaryArtist)', falling back to NetEase")
-            return try neteaseFallback.getLyrics(query, options: options)
+        // Word-first rule (Brandy 2026-12-11): 汽水/QQ/网易云优先逐字歌词，
+        // 酷狗兜底. QQ's reachable lyric endpoint
+        // (fcg_query_lyric_new) returns line-timed LRC only, even with
+        // qrc=1. The musicu GetPlayLyricInfo endpoint does return QRC,
+        // but as encrypted hex; the standard 3DES key
+        // ("!@#)(*$%123ZXC!@!@#)(NHL") does NOT decrypt it (verified
+        // from the VM 2026-12-11 — garbage, no zlib header), and QQ's
+        // real QRC cipher is a modified DES that is not verified here.
+        // Shipping unverified decryption is worse than skipping, and a
+        // QQ line-only result must not count as a hit, so QQ keeps its
+        // chain position but passes to NetEase YRC until QRC is cracked.
+        // Manual QQ matches still fetch LRC (explicit user choice).
+        writeDebugLog("[QQ音乐] QQ word timing (QRC) not cracked; line-only QQ does not count as a hit, falling through to 网易云音乐 YRC")
+        return try neteaseFallback.getLyrics(query, options: options)
     }
-}
 }

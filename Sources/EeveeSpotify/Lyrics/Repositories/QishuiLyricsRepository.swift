@@ -523,6 +523,13 @@ final class QishuiLyricsRepository: LyricsRepository {
 
             do {
                 let (dto, karaoke) = try seoTrackLyrics(for: track.id)
+                // Word-first rule: Qishui only counts as a hit with REAL
+                // word timing. A line-only seo_track result falls through
+                // to QQ/NetEase/Kugou instead of winning the chain.
+                guard let karaoke else {
+                    writeDebugLog("[汽水音乐] seo_track for '\(track.name)' has no word timing, not a hit; falling through")
+                    throw LyricsError.noSuchSong
+                }
                 // Publish the real word-timed karaoke so the custom view
                 // scrolls word by word; the line-synced publisher skips
                 // tracks the store already has (see wasSet in
@@ -531,7 +538,7 @@ final class QishuiLyricsRepository: LyricsRepository {
                 // published below carries the same cover so the custom view
                 // can show the big album art.
                 let effectiveCover = dto.coverArtURL ?? track.coverURL
-                if let karaoke = karaoke {
+                do {
                     var karaokeWithCover = karaoke
                     if karaokeWithCover.coverArtURL == nil {
                         karaokeWithCover.coverArtURL = effectiveCover
