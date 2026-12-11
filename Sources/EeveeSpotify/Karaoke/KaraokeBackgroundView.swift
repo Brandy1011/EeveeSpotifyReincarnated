@@ -49,7 +49,7 @@ struct KaraokeBackgroundView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
-                    .blur(radius: 60)
+                    .blur(radius: 90)
                     .ignoresSafeArea()
             }
         }

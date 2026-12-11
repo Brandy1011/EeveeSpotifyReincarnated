@@ -198,10 +198,11 @@ final class QishuiLyricsRepository: LyricsRepository {
             do {
                 let data = try fetchData(from: url, session: searchSession)
                 let found = tracks(from: data)
-                if !found.isEmpty { return found }
-                if data.isEmpty {
-                    writeDebugLog("[汽水音乐] PC search for '\(keyword)' returned an empty body")
+                if !found.isEmpty {
+                    writeDebugLog("[汽水音乐] PC search for '\(keyword)' returned \(found.count) tracks (\(data.count) bytes)")
+                    return found
                 }
+                writeDebugLog("[汽水音乐] PC search for '\(keyword)' returned \(data.count) bytes, no tracks. Body: \(String(data: data, encoding: .utf8)?.prefix(200) ?? "<non-utf8>")")
             } catch {
                 writeDebugLog("[汽水音乐] PC search for '\(keyword)' failed: \(error)")
             }
@@ -213,10 +214,11 @@ final class QishuiLyricsRepository: LyricsRepository {
                     "Content-Type": "application/json; charset=UTF-8",
                 ])
                 let found = tracks(from: data)
-                if !found.isEmpty { return found }
-                if data.isEmpty {
-                    writeDebugLog("[汽水音乐] Android search for '\(keyword)' returned an empty body")
+                if !found.isEmpty {
+                    writeDebugLog("[汽水音乐] Android search for '\(keyword)' returned \(found.count) tracks (\(data.count) bytes)")
+                    return found
                 }
+                writeDebugLog("[汽水音乐] Android search for '\(keyword)' returned \(data.count) bytes, no tracks. Body: \(String(data: data, encoding: .utf8)?.prefix(200) ?? "<non-utf8>")")
             } catch {
                 writeDebugLog("[汽水音乐] Android search for '\(keyword)' failed: \(error)")
             }

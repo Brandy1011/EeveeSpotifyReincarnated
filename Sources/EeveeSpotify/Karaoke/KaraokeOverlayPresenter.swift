@@ -3,6 +3,11 @@ import SwiftUI
 
 final class KaraokeSizeObserver: ObservableObject {
     @Published var size: CGSize
+    /// Safe area insets of the hosting view. The lyrics view lays out
+    /// full-bleed (ignoresSafeArea) and pads content by these insets, so
+    /// nothing overflows under the Dynamic Island / home indicator in
+    /// either orientation (Brandy #39: 横屏竖屏都溢出屏幕).
+    @Published var insets: UIEdgeInsets = .zero
 
     init(size: CGSize = UIScreen.main.bounds.size) {
         self.size = size
@@ -85,9 +90,12 @@ final class KaraokeHostingController<Content: View>: UIHostingController<Content
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let s = view.bounds.size
-        guard s.width > 0, s.height > 0, s != sizeObserver.size else { return }
+        let i = view.safeAreaInsets
+        guard s.width > 0, s.height > 0,
+              s != sizeObserver.size || i != sizeObserver.insets else { return }
         DispatchQueue.main.async {
             self.sizeObserver.size = s
+            self.sizeObserver.insets = i
         }
     }
 

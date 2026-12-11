@@ -60,6 +60,7 @@ struct KaraokeLyricsView: View {
         return (s.width > 0 && s.height > 0) ? s : UIScreen.main.bounds.size
     }
 
+    private var safeInsets: UIEdgeInsets { sizeObserver.insets }
     private var screenWidth: CGFloat { screenSize.width }
     private var screenHeight: CGFloat { screenSize.height }
     private var isLandscape: Bool { screenWidth > screenHeight }
@@ -81,6 +82,12 @@ struct KaraokeLyricsView: View {
                 }
             }
         }
+        // Full-bleed: layout uses the true screen size and pads content
+        // by the safe area insets itself. Without this, SwiftUI insets
+        // the root by the safe area while the layout is sized to the
+        // full screen, so content overflows in BOTH orientations
+        // (Brandy #39: 横屏竖屏都溢出屏幕).
+        .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .onAppear { loadCover(); refreshHeader(); showBadgeTemporarily() }
         .onChange(of: model.trackId) { _ in loadCover(); refreshHeader(); showBadgeTemporarily() }
@@ -109,6 +116,7 @@ struct KaraokeLyricsView: View {
             titleRow
                 .gesture(dismissDrag)
             lyricsScroll(lyrics: lyrics, layouts: layouts, width: screenWidth)
+                .padding(.bottom, safeInsets.bottom)
                 .overlay(alignment: .bottom) { sourceBadge(lyrics: lyrics) }
         }
     }
@@ -122,9 +130,11 @@ struct KaraokeLyricsView: View {
             VStack(spacing: 0) {
                 titleRow
                     .gesture(dismissDrag)
-                lyricsScroll(lyrics: lyrics, layouts: layouts, width: screenWidth * 0.5)
+                lyricsScroll(lyrics: lyrics, layouts: layouts, width: screenWidth * 0.5 - safeInsets.right)
+                    .padding(.bottom, safeInsets.bottom)
                     .overlay(alignment: .bottom) { sourceBadge(lyrics: lyrics) }
             }
+            .padding(.trailing, safeInsets.right)
             .frame(width: screenWidth * 0.5)
         }
     }
@@ -153,24 +163,41 @@ struct KaraokeLyricsView: View {
         // fade mask below only fades alpha; it never cuts pixels.
         // The cover's trailing edge fades into the blurred background
         // (bottom in portrait, right in landscape) — no hard line.
-        .mask(coverFadeMask(isLandscape: isLandscape))
+        .mask(coverFadeMask(width: width, height: height, isLandscape: isLandscape))
         .contentShape(Rectangle())
         .overlay(alignment: .top) { dragHandleZone }
         .gesture(dismissDrag)
     }
 
-    /// Fade mask for the cover's trailing edge. Portrait melts the bottom
-    /// into the background (opaque until 82%). Landscape must keep the
-    /// WHOLE cover visible (Brandy #38: the right side looked cropped):
-    /// the fitted square image is narrower than its frame, so an 82% fade
-    /// starts inside the image and eats its right portion. Landscape
-    /// therefore only softens the very edge (opaque until 94%).
-    private func coverFadeMask(isLandscape: Bool) -> some View {
-        LinearGradient(
+    /// Fade mask for the cover's trailing edge, computed from the FITTED
+    /// IMAGE rect inside its frame (not the frame itself): the last 14%
+    /// of the image melts gradually into the blurred background. Frame-
+    /// relative stops either ate the cover (82% in landscape, #38) or
+    /// left a harsh hard edge (94%, #39: 封面边缘生硬过渡，没有融为一体).
+    /// Image-relative stops keep the whole cover recognisable while the
+    /// edge itself dissolves into the same-image background.
+    private func coverFadeMask(width: CGFloat, height: CGFloat, isLandscape: Bool) -> some View {
+        let imageSize = coverLoader.image?.size ?? CGSize(width: 1, height: 1)
+        let scale = min(width / max(imageSize.width, 1), height / max(imageSize.height, 1))
+        let fittedWidth = imageSize.width * scale
+        let fittedHeight = imageSize.height * scale
+        let fadeFraction: CGFloat = 0.14
+        let start: CGFloat
+        let end: CGFloat
+        if isLandscape {
+            let imageRight = (width + fittedWidth) / 2
+            start = max(0, (imageRight - fittedWidth * fadeFraction) / width)
+            end = min(1, imageRight / width)
+        } else {
+            let imageBottom = (height + fittedHeight) / 2
+            start = max(0, (imageBottom - fittedHeight * fadeFraction) / height)
+            end = min(1, imageBottom / height)
+        }
+        return LinearGradient(
             stops: [
                 .init(color: .black, location: 0),
-                .init(color: .black, location: isLandscape ? 0.94 : 0.82),
-                .init(color: .clear, location: 1),
+                .init(color: .black, location: start),
+                .init(color: .clear, location: end),
             ],
             startPoint: isLandscape ? .leading : .top,
             endPoint: isLandscape ? .trailing : .bottom
@@ -185,7 +212,7 @@ struct KaraokeLyricsView: View {
             Capsule()
                 .fill(Color.white.opacity(0.9))
                 .frame(width: 36, height: 5)
-                .padding(.top, 10)
+                .padding(.top, 10 + (isLandscape ? 0 : safeInsets.top))
                 .padding(.bottom, 14)
         }
         .frame(maxWidth: .infinity)
@@ -215,14 +242,14 @@ struct KaraokeLyricsView: View {
                     Text(title)
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
                         .lineLimit(1)
                 }
                 if let artist = headerArtist, !artist.isEmpty {
                     Text(artist)
                         .font(.system(size: 16, weight: .regular))
                         .foregroundColor(.white.opacity(0.85))
-                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
                         .lineLimit(1)
                 }
             }
@@ -232,21 +259,21 @@ struct KaraokeLyricsView: View {
                     Image(systemName: KaraokeNowPlayingControls.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
                 Button(action: KaraokeNowPlayingControls.toggleHeart) {
                     Image(systemName: "heart.fill")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
                 Button(action: KaraokeNowPlayingControls.showMore) {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.55), radius: 6, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
             }
@@ -254,17 +281,11 @@ struct KaraokeLyricsView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
-        .background(
-            LinearGradient(
-                stops: [
-                    .init(color: Color.black.opacity(0.30), location: 0),
-                    .init(color: Color.black.opacity(0.18), location: 0.6),
-                    .init(color: Color.black.opacity(0.08), location: 1),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
+        // NO scrim background: the dark gradient rectangle rendered as a
+        // grey wide strip between cover and lyrics (Brandy #39:
+        // 竖版有灰色宽条) and broke the cover/background blend. White
+        // text/icons carry a strong shadow instead, directly on the
+        // blurred cover, as in LyricsNow.
     }
 
     private func lyricsScroll(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout], width: CGFloat) -> some View {
