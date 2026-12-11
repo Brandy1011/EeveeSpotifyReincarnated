@@ -6,8 +6,9 @@ import MediaPlayer
 /// - Portrait: cover top ~50% showing the WHOLE image (scaledToFit — never
 ///   cropped, never full-screen), thin white drag handle at the top center
 ///   of the cover, title/artist + pause/heart/more row below the cover,
-///   lyrics left-aligned underneath (current line large/bright/bold,
-///   others dim + blurred further from the current line), source badge
+///   lyrics underneath (alignment follows the user's left/center/right
+///   setting; current line large/bright/bold, others dim + blurred
+///   further from the current line), source badge
 ///   (green checkmark + provider name) floating at the bottom.
 /// - Landscape: cover left ~50% width, full height; right column with
 ///   title/artist + controls at top, lyrics below, badge bottom-right.
@@ -343,10 +344,10 @@ private struct KaraokeScrollingLines: View {
     private let horizontalPadding: CGFloat = 24
 
     var body: some View {
-        // LyricsNow: lyrics are left-aligned, every line starting at the
-        // same left margin — not centered (the user's alignment setting is
-        // intentionally not applied here; this view replicates LyricsNow).
-        let alignment: HorizontalAlignment = .leading
+        // Alignment follows the user's setting (left/center/right) —
+        // Brandy: "左对齐你不用管，可以自行设置居中或者右对齐".
+        // The 7251618 hard-coded .leading was wrong; the setting rules.
+        let alignment = options.textAlignment.horizontalAlignment
         let flip: CGFloat = options.reversedDirection ? -1 : 1
 
         ScrollViewReader { proxy in
@@ -355,7 +356,17 @@ private struct KaraokeScrollingLines: View {
                     Spacer().frame(height: 12)
 
                     ForEach(Array(layouts.enumerated()), id: \.offset) { index, layout in
-                        let distance = activeLineIndex.map { abs(index - $0) } ?? 999
+                        // No active line yet (playback position unknown —
+                        // e.g. first open before the player observer has
+                        // reported a position, or the intro before the
+                        // first line): do NOT push every line to max
+                        // blur/dim. The old 999 sentinel made all lines
+                        // blur-9 at 0.40 opacity, which on the light
+                        // blurred-cover background is effectively
+                        // invisible — the "no lyrics on first open"
+                        // report. Treat them as adjacent lines instead,
+                        // as #35 did (mild blur, readable).
+                        let distance = activeLineIndex.map { abs(index - $0) } ?? 1
                         KaraokeLineView(
                             layout: layout,
                             currentMs: currentMs,
