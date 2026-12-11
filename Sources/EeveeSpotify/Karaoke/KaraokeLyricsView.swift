@@ -177,15 +177,31 @@ struct KaraokeLyricsView: View {
         let columnWidth = max(0, screenWidth - coverWidth)
         return HStack(alignment: .top, spacing: 0) {
             coverView(width: coverWidth, height: coverHeight, isLandscape: true)
+            // The right column is a full-height panel: its scrim
+            // background fills the column edge-to-edge (top/bottom/
+            // right flush). Safe-area insets pad only the TEXT inside
+            // it — the old layout padded the lyrics scroll view itself
+            // by the bottom/right insets, which shrank its scrim
+            // background short of the bottom and right edges and left
+            // a differently-coloured strip below the panel (Brandy
+            // #49 landscape). The column also gets an explicit full
+            // height instead of sizing to its content.
             VStack(spacing: 0) {
                 titleRow
+                    // Landscape top inset is 0, so without this the
+                    // title row sits clipped against the top edge.
+                    .padding(.top, max(safeInsets.top, 12))
                     .gesture(dismissDrag)
-                lyricsScroll(lyrics: lyrics, layouts: layouts, width: columnWidth - safeInsets.right)
-                    .padding(.bottom, safeInsets.bottom)
-                    .overlay(alignment: .bottom) { sourceBadge(lyrics: lyrics) }
+                lyricsScroll(lyrics: lyrics, layouts: layouts, width: columnWidth - safeInsets.right, showScrim: false)
+                    .frame(maxHeight: .infinity)
+                    .overlay(alignment: .bottom) {
+                        sourceBadge(lyrics: lyrics)
+                            .padding(.bottom, safeInsets.bottom)
+                    }
             }
             .padding(.trailing, safeInsets.right)
-            .frame(width: columnWidth)
+            .frame(width: columnWidth, height: screenHeight, alignment: .top)
+            .background(lyricsScrim)
         }
         .frame(width: screenWidth, height: screenHeight, alignment: .topLeading)
     }
@@ -321,7 +337,24 @@ struct KaraokeLyricsView: View {
         // blurred cover, as in LyricsNow.
     }
 
-    private func lyricsScroll(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout], width: CGFloat) -> some View {
+    /// Subtle scrim behind the lyrics, fading in from the top, so the
+    /// white lyrics stay readable on the light blurred background
+    /// without darkening the whole view. Portrait hangs it on the
+    /// scroll view; landscape hangs it on the whole right column so
+    /// the panel fills the full height edge-to-edge.
+    private var lyricsScrim: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: Color.black.opacity(0.0), location: 0),
+                .init(color: Color.black.opacity(0.10), location: 0.25),
+                .init(color: Color.black.opacity(0.22), location: 1),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    private func lyricsScroll(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout], width: CGFloat, showScrim: Bool = true) -> some View {
         TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { _ in
             let currentMs = KaraokePlaybackTracker.shared.currentPositionMs()
             KaraokeScrollingLines(
@@ -334,20 +367,11 @@ struct KaraokeLyricsView: View {
                 onTapLine: { startMs in KaraokeNowPlayingControls.seek(toMs: startMs) }
             )
         }
-        // Subtle scrim behind the lyrics only, fading in from the top, so
-        // the white lyrics stay readable on the light blurred background
-        // without darkening the whole view.
-        .background(
-            LinearGradient(
-                stops: [
-                    .init(color: Color.black.opacity(0.0), location: 0),
-                    .init(color: Color.black.opacity(0.10), location: 0.25),
-                    .init(color: Color.black.opacity(0.22), location: 1),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
+        .background {
+            if showScrim {
+                lyricsScrim
+            }
+        }
     }
 
     /// Which provider the lyrics came from (e.g. "QQ音乐"), as a floating
