@@ -177,18 +177,29 @@ func activateKaraokeHooks() {
     }
 }
 
-// MARK: - Native player single-line karaoke sweep
+// MARK: - Native player lyrics source replacement + karaoke sweep
 //
-// Brandy: the Now Playing lyric line should sweep word by word
-// (卡拉ok滚动字幕), using REAL word timing only. Spotify's lyrics
-// preview view class is known (CanvasNowPlayingLyricsView, already
-// hooked by PlayerDeclutter), but its internal label structure is not.
-// So this is deliberately conservative: it only recolours a UILabel
-// whose text EXACTLY equals the current word-timed line (Simplified),
-// painting sung syllables full white and unsung ones dimmed, driven by
-// the playback tracker position. No exact match = no touch, so a
-// different internal layout degrades to today's plain line, never to a
-// broken player. Line-only lyrics (Kugou fallback) never sweep.
+// Brandy (2026-12-11): replace Spotify's native lyrics SOURCE with
+// ours — Qishui/QQ/NetEase word-by-word priority, Kugou line
+// fallback — not just recolour Spotify's line. The data layer
+// already swaps the color-lyrics payload (toSpotifyLyricsData), but
+// on chain failure/timeout Spotify's own buffer is replayed, and
+// the Canvas preview may not read that payload at all, so the
+// native line could still show Spotify's text or nothing. This
+// closes that gap at the label: when our chain has a hit for the
+// current track, the preview label's text is set to OUR current
+// line (Simplified) on the 0.1s timer, re-applied whenever
+// Spotify writes its own text back, with the word sweep painted on
+// top when real syllable timing exists (line-only Kugou shows
+// plain). No hit, or 禁用歌词替换 on, restores/leaves the native
+// text untouched — no lyrics is better than wrong lyrics.
+// Spotify's lyrics preview view class is known
+// (CanvasNowPlayingLyricsView, already hooked by PlayerDeclutter),
+// but its internal label structure is not, so label choice is
+// conservative: a previously claimed label, else an exact match
+// with one of our lines, else the only label, else the longest
+// non-empty label. First application and the label inventory go to
+// the debug log so her log confirms the internal structure.
 
 struct KaraokePlayerSweepGroup: HookGroup {}
 
@@ -214,9 +225,23 @@ final class KaraokePlayerSweep {
 
     private var views: [WeakView] = []
     private var timer: Timer?
-    private var lastSungCount: [ObjectIdentifier: Int] = [:]
     private var didLogApply = false
     private var didLogLabels = false
+
+    // One claimed preview label: what Spotify had there before we
+    // replaced it (restored when our chain has no hit or replacement
+    // is switched off) and what we last wrote (so Spotify writing its
+    // own text back is detected and re-replaced, while our own write
+    // is not mistaken for Spotify's).
+    private struct Claim {
+        weak var label: UILabel?
+        var originalText: String?
+        var originalAttributed: NSAttributedString?
+        var trackId: String
+        var appliedText: String
+        var appliedSungCount: Int
+    }
+    private var claims: [ObjectIdentifier: Claim] = [:]
 
     private final class WeakView {
         weak var view: UIView?
@@ -250,18 +275,42 @@ final class KaraokePlayerSweep {
         return result
     }
 
+    // Hand every claimed label back to Spotify, but only if it still
+    // shows our text — if Spotify already wrote something newer,
+    // that newer text wins and is left alone.
+    private func restoreAll() {
+        for claim in claims.values {
+            guard let label = claim.label,
+                  label.text?.trimmingCharacters(in: .whitespaces) == claim.appliedText
+            else { continue }
+            if let originalAttributed = claim.originalAttributed {
+                label.attributedText = originalAttributed
+            } else {
+                label.text = claim.originalText
+            }
+        }
+        claims.removeAll()
+    }
+
     private func tick() {
         views.removeAll { $0.view == nil }
-        guard !views.isEmpty,
+        claims = claims.filter { $0.value.label != nil }
+        guard !views.isEmpty else { return }
+
+        // 禁用歌词替换: native source stays Spotify's.
+        guard UserDefaults.lyricsSource.isReplacingLyrics,
               let trackId = KaraokePlaybackTracker.shared.currentTrackId(),
               let lyrics = KaraokeLyricsStore.shared.lyrics(forTrackId: trackId),
-              !lyrics.lines.isEmpty else { return }
+              !lyrics.lines.isEmpty else {
+            restoreAll()
+            return
+        }
 
         let positionMs = KaraokePlaybackTracker.shared.currentPositionMs()
-        guard let line = lyrics.lines.last(where: { positionMs >= $0.startMs }) else { return }
-        // Only real word timing sweeps: a line-synced DTO has one
-        // whole-line syllable, which would light up all at once.
-        guard line.syllables.count > 1 else { return }
+        // Before the first line starts, show that first line unsung,
+        // like the native preview does during an intro.
+        guard let line = lyrics.lines.last(where: { positionMs >= $0.startMs })
+                ?? lyrics.lines.first else { return }
 
         // Build the Simplified plain text with each syllable's range,
         // mirroring KaraokeSyllableDto.plainText spacing.
@@ -279,47 +328,102 @@ final class KaraokePlayerSweep {
             previousIsPartOfWord = syllable.isPartOfWord
         }
         let targetText = plain.trimmingCharacters(in: .whitespaces)
-        guard !targetText.isEmpty else { return }
-        let sungCount = ranges.filter { positionMs >= $0.endMs }.count
+        guard !targetText.isEmpty else {
+            restoreAll()
+            return
+        }
+        // Only real word timing sweeps: a line-synced DTO has one
+        // whole-line syllable, shown plain white (Kugou fallback).
+        let sungCount = line.syllables.count > 1
+            ? ranges.filter { positionMs >= $0.endMs }.count
+            : ranges.count
+
+        // Every line of ours, for recognising a label Spotify already
+        // filled from the replaced color-lyrics payload.
+        let ourLineTexts = Set(lyrics.lines.map {
+            $0.plainText.simplifiedChinese.trimmingCharacters(in: .whitespaces)
+        })
 
         for weakView in views {
-            guard let view = weakView.view, view.window != nil, !view.isHidden else { continue }
+            guard let view = weakView.view, view.window != nil,
+                  !view.isHidden, view.alpha > 0.01 else { continue }
             let allLabels = labels(in: view)
             if !didLogLabels {
                 didLogLabels = true
                 let texts = allLabels.map { "'\($0.text ?? "")'" }.joined(separator: ", ")
-                writeDebugLog("[Karaoke] player sweep: \(allLabels.count) labels in lyrics preview: \(texts)")
+                writeDebugLog("[Karaoke] player lyrics source: \(allLabels.count) labels in lyrics preview: \(texts)")
             }
-            for label in allLabels {
-                guard let labelText = label.text,
-                      labelText.trimmingCharacters(in: .whitespaces) == targetText else { continue }
-                let key = ObjectIdentifier(label)
-                if lastSungCount[key] == sungCount { continue }
-                lastSungCount[key] = sungCount
+            guard !allLabels.isEmpty else { continue }
 
-                let attributed = NSMutableAttributedString(
-                    string: labelText,
-                    attributes: [
-                        .font: label.font as Any,
-                        .foregroundColor: UIColor.white.withAlphaComponent(0.45),
-                    ]
-                )
-                // Ranges were built on the untrimmed plain text; the
-                // label matched after trimming, so shift by any leading
-                // whitespace the plain text had.
-                let leading = plain.count - plain.drop(while: { $0 == " " }).count
-                for (range, endMs) in ranges where positionMs >= endMs {
-                    let shifted = NSRange(location: range.location - leading, length: range.length)
-                    if shifted.location >= 0,
-                       shifted.location + shifted.length <= (labelText as NSString).length {
-                        attributed.addAttribute(.foregroundColor, value: UIColor.white, range: shifted)
+            let label = allLabels.first { claims[ObjectIdentifier($0)] != nil }
+                ?? allLabels.first {
+                    ourLineTexts.contains($0.text?.trimmingCharacters(in: .whitespaces) ?? "")
+                }
+                ?? (allLabels.count == 1 ? allLabels.first : nil)
+                ?? allLabels.max {
+                    ($0.text?.count ?? 0) < ($1.text?.count ?? 0)
+                }
+            guard let label = label else { continue }
+            let key = ObjectIdentifier(label)
+
+            if var claim = claims[key] {
+                if claim.trackId != trackId {
+                    // New track: whatever Spotify shows now is the new
+                    // native text to restore later, unless it is still
+                    // our previous track's line.
+                    let current = label.text?.trimmingCharacters(in: .whitespaces)
+                    if current != claim.appliedText {
+                        claim.originalText = label.text
+                        claim.originalAttributed = label.attributedText
                     }
+                    claim.trackId = trackId
+                    claim.appliedText = ""
+                    claim.appliedSungCount = -1
+                    claims[key] = claim
                 }
-                label.attributedText = attributed
-                if !didLogApply {
-                    didLogApply = true
-                    writeDebugLog("[Karaoke] player sweep applied to '\(targetText)' (\(sungCount)/\(ranges.count) syllables sung)")
+            } else {
+                claims[key] = Claim(
+                    label: label,
+                    originalText: label.text,
+                    originalAttributed: label.attributedText,
+                    trackId: trackId,
+                    appliedText: "",
+                    appliedSungCount: -1
+                )
+            }
+
+            // Already showing our line with the right sweep state:
+            // leave it (Spotify writing its own text back changes
+            // label.text and falls through to re-replace below).
+            if claims[key]?.appliedText == targetText,
+               claims[key]?.appliedSungCount == sungCount,
+               label.text?.trimmingCharacters(in: .whitespaces) == targetText {
+                continue
+            }
+
+            let attributed = NSMutableAttributedString(
+                string: targetText,
+                attributes: [
+                    .font: label.font as Any,
+                    .foregroundColor: UIColor.white.withAlphaComponent(0.45),
+                ]
+            )
+            // Ranges were built on the untrimmed plain text; shift by
+            // any leading whitespace trimming removed.
+            let leading = plain.count - plain.drop(while: { $0 == " " }).count
+            for (range, endMs) in ranges where positionMs >= endMs || line.syllables.count <= 1 {
+                let shifted = NSRange(location: range.location - leading, length: range.length)
+                if shifted.location >= 0,
+                   shifted.location + shifted.length <= (targetText as NSString).length {
+                    attributed.addAttribute(.foregroundColor, value: UIColor.white, range: shifted)
                 }
+            }
+            label.attributedText = attributed
+            claims[key]?.appliedText = targetText
+            claims[key]?.appliedSungCount = sungCount
+            if !didLogApply {
+                didLogApply = true
+                writeDebugLog("[Karaoke] player lyrics source replaced with '\(targetText)' (\(sungCount)/\(ranges.count) syllables sung, provider \(lyrics.providerName ?? "?"))")
             }
         }
     }
