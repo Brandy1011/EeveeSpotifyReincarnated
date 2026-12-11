@@ -44,7 +44,11 @@ struct KaraokeLineView: View {
     }
 
     var body: some View {
-        KaraokeFlowLayout(spacing: 8, alignment: alignment) {
+        // maxWidth is the authoritative wrap width: the flow layout must
+        // wrap at availableWidth even when SwiftUI's proposal arrives as
+        // nil/infinite (ScrollView measurement), otherwise long lines stay
+        // on one row and get clipped at the right edge (the #36 cut).
+        KaraokeFlowLayout(spacing: 8, alignment: alignment, maxWidth: availableWidth) {
             ForEach(Array(layout.words.enumerated()), id: \.offset) { _, word in
                 KaraokeWordView(syllables: word, currentMs: currentMs, isActiveLine: isActiveLine, isRTL: layout.isRTL, fontSize: fontSize)
             }

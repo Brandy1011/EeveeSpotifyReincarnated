@@ -112,4 +112,36 @@ struct KaraokeLyricsDto: Codable {
     var uploaderUrl: String? = nil
     var makerName: String? = nil
     var makerUrl: String? = nil
+
+    /// A copy with every lyric syllable (and the provider/uploader/maker
+    /// names) converted to Simplified Chinese for display (Brandy:
+    /// "歌词繁体自动转换简体"). Matching and caching use the original text;
+    /// only the copy handed to the view is converted, so this never
+    /// changes what gets matched or stored.
+    var simplifiedForDisplay: KaraokeLyricsDto {
+        var copy = self
+        copy.lines = lines.map { line in
+            var l = line
+            l.syllables = line.syllables.map { s in
+                var ns = s
+                ns.text = s.text.simplifiedChinese
+                return ns
+            }
+            return l
+        }
+        if let p = copy.providerName { copy.providerName = p.simplifiedChinese }
+        if let u = copy.uploaderName { copy.uploaderName = u.simplifiedChinese }
+        if let m = copy.makerName { copy.makerName = m.simplifiedChinese }
+        return copy
+    }
+}
+
+extension String {
+    /// Traditional → Simplified Chinese for display. Returns the original
+    /// string unchanged when the transform is unavailable or the string
+    /// has no Traditional characters. Same transform the matching code
+    /// already uses (normalizedForMatch in MetingLyricsRepository).
+    var simplifiedChinese: String {
+        applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? self
+    }
 }

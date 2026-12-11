@@ -39,6 +39,11 @@ struct KaraokeLyricsView: View {
     /// lyrics-lookup capture as fallback (see refreshHeader).
     @State private var headerTitle: String?
     @State private var headerArtist: String?
+    /// Source badge visibility: the badge shows briefly when the view
+    /// opens or the track changes, then fades out after a few seconds
+    /// (Brandy: a pinned badge blocks the lyrics). Re-shown on each
+    /// new track/source.
+    @State private var badgeVisible = true
     @ObservedObject var sizeObserver: KaraokeSizeObserver
     private let options = UserDefaults.karaokeOptions
     /// Refreshes the header title/artist once a second.
@@ -77,10 +82,20 @@ struct KaraokeLyricsView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear { loadCover(); refreshHeader() }
-        .onChange(of: model.trackId) { _ in loadCover(); refreshHeader() }
+        .onAppear { loadCover(); refreshHeader(); showBadgeTemporarily() }
+        .onChange(of: model.trackId) { _ in loadCover(); refreshHeader(); showBadgeTemporarily() }
         .onChange(of: model.lyrics?.coverArtURL) { _ in loadCover() }
         .onReceive(headerTimer) { _ in refreshHeader() }
+    }
+
+    /// Shows the source badge, then fades it out after ~4 seconds so it
+    /// never sits on top of the lyrics. Called on open and on each track
+    /// change.
+    private func showBadgeTemporarily() {
+        badgeVisible = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            withAnimation(.easeOut(duration: 0.6)) { badgeVisible = false }
+        }
     }
 
     // MARK: - Layout
@@ -132,7 +147,10 @@ struct KaraokeLyricsView: View {
             }
         }
         .frame(width: width, height: height)
-        .clipped()
+        // No .clipped(): scaledToFit already fits the whole image inside
+        // the frame, and clipping is what cut the cover's edges in
+        // landscape on #36 (the "G.E.M." letters and bottom text). The
+        // fade mask below only fades alpha; it never cuts pixels.
         // The cover's trailing edge fades into the blurred background
         // (bottom in portrait, right in landscape) — no hard line.
         .mask(coverFadeMask(isLandscape: isLandscape))
@@ -179,6 +197,14 @@ struct KaraokeLyricsView: View {
     /// as fallback), so the row can never be empty even if Now Playing
     /// info lags the track change. The heart is filled white, as in
     /// LyricsNow.
+    ///
+    /// The row sits directly on the blurred-cover background, which for a
+    /// light cover (e.g. the pale-pink G.E.M. art) is nearly white — white
+    /// text and icons on it are invisible, which is why the row looked
+    /// missing on #36. A dark scrim behind the row (the lyrics area has
+    /// its own scrim, but it does not reach up here) makes the white
+    /// text/icons read on any cover. Text also carries a soft shadow as
+    /// a second layer of readability.
     private var titleRow: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
@@ -186,12 +212,14 @@ struct KaraokeLyricsView: View {
                     Text(title)
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
                         .lineLimit(1)
                 }
                 if let artist = headerArtist, !artist.isEmpty {
                     Text(artist)
                         .font(.system(size: 16, weight: .regular))
-                        .foregroundColor(.white.opacity(0.7))
+                        .foregroundColor(.white.opacity(0.85))
+                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
                         .lineLimit(1)
                 }
             }
@@ -201,18 +229,21 @@ struct KaraokeLyricsView: View {
                     Image(systemName: KaraokeNowPlayingControls.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
                 Button(action: KaraokeNowPlayingControls.toggleHeart) {
                     Image(systemName: "heart.fill")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
                 Button(action: KaraokeNowPlayingControls.showMore) {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
             }
@@ -220,6 +251,17 @@ struct KaraokeLyricsView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
+        .background(
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0.30), location: 0),
+                    .init(color: Color.black.opacity(0.18), location: 0.6),
+                    .init(color: Color.black.opacity(0.08), location: 1),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 
     private func lyricsScroll(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout], width: CGFloat) -> some View {
@@ -253,10 +295,12 @@ struct KaraokeLyricsView: View {
 
     /// Which provider the lyrics came from (e.g. "QQ音乐"), as a floating
     /// pill at the bottom — the LyricsNow source badge, with its green
-    /// checkmark. Hidden when the lyrics carry no provider name.
+    /// checkmark. Hidden when the lyrics carry no provider name, and
+    /// auto-hidden a few seconds after open / track change (badgeVisible)
+    /// so it never sits on top of the lyrics (Brandy).
     private func sourceBadge(lyrics: KaraokeLyricsDto) -> some View {
         Group {
-            if let name = lyrics.providerName, !name.isEmpty {
+            if badgeVisible, let name = lyrics.providerName, !name.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .bold))
@@ -306,18 +350,19 @@ struct KaraokeLyricsView: View {
     /// Header title/artist: live Now Playing info first; if it is nil or
     /// stale for this track, the title/artist the lyrics lookup captured
     /// for this track (V91TrackMetadataCapture). Never clears a value it
-    /// already has, so the row cannot go blank mid-song.
+    /// already has, so the row cannot go blank mid-song. Displayed in
+    /// Simplified Chinese (Brandy: Traditional auto-converts to Simplified).
     private func refreshHeader() {
         if let info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
             let t = info[MPMediaItemPropertyTitle] as? String
             let a = info[MPMediaItemPropertyArtist] as? String
-            if let t, !t.isEmpty { headerTitle = t }
-            if let a, !a.isEmpty { headerArtist = a }
+            if let t, !t.isEmpty { headerTitle = t.simplifiedChinese }
+            if let a, !a.isEmpty { headerArtist = a.simplifiedChinese }
             if headerTitle != nil, headerArtist != nil { return }
         }
         if let trackId = model.trackId, capturedTrackId == trackId {
-            if let t = capturedTrackTitle, !t.isEmpty { headerTitle = t }
-            if let a = capturedArtistName, !a.isEmpty { headerArtist = a }
+            if let t = capturedTrackTitle, !t.isEmpty { headerTitle = t.simplifiedChinese }
+            if let a = capturedArtistName, !a.isEmpty { headerArtist = a.simplifiedChinese }
         }
     }
 

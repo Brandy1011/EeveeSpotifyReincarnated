@@ -7,6 +7,15 @@ import SwiftUI
 /// matching Spotify's own lyrics view and Spicetify's, rather than ragged
 /// left-aligned text; configurable via the left/center/right setting).
 ///
+/// `maxWidth` is the authoritative wrap width, passed in by the caller
+/// (KaraokeLineView's availableWidth). It exists because the Layout
+/// proposal width can arrive as nil/infinite inside a ScrollView's
+/// measurement pass — and with an infinite maxWidth computeRows puts every
+/// word on one row and the frame clips the overflow, which is exactly the
+/// "long lyric lines cut off at the right edge" Brandy reported on #36.
+/// With an explicit maxWidth the wrap no longer depends on what proposal
+/// SwiftUI happens to pass.
+///
 /// SwiftUI's Layout protocol (the clean way to do this) is iOS 16+. This
 /// project's only existing @available check gates at iOS 15, so on iOS 15
 /// devices we fall back to a simple non-wrapping, centered HStack instead
@@ -17,11 +26,13 @@ import SwiftUI
 struct KaraokeFlowLayout<Content: View>: View {
     let spacing: CGFloat
     var alignment: HorizontalAlignment = .center
+    /// Authoritative wrap width. Nil means "use the Layout proposal".
+    var maxWidth: CGFloat? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         if #available(iOS 16.0, *) {
-            KaraokeFlowLayoutImpl(spacing: spacing, alignment: alignment) {
+            KaraokeFlowLayoutImpl(spacing: spacing, alignment: alignment, maxWidth: maxWidth) {
                 content()
             }
         } else {
@@ -37,6 +48,7 @@ struct KaraokeFlowLayout<Content: View>: View {
 private struct KaraokeFlowLayoutImpl: Layout {
     let spacing: CGFloat
     var alignment: HorizontalAlignment = .center
+    var maxWidth: CGFloat? = nil
 
     /// One wrapped row: which subview indices it contains, their
     /// individually-measured sizes, and the row's total content width
@@ -77,15 +89,19 @@ private struct KaraokeFlowLayoutImpl: Layout {
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        let rows = computeRows(subviews: subviews, maxWidth: maxWidth)
+        let width = maxWidth ?? proposal.width ?? .infinity
+        let rows = computeRows(subviews: subviews, maxWidth: width)
         let totalHeight = rows.reduce(CGFloat(0)) { $0 + $1.height }
             + CGFloat(max(0, rows.count - 1)) * spacing
-        return CGSize(width: maxWidth, height: totalHeight)
+        // Never report an infinite width: with an infinite proposal the
+        // parent frame would clip the single unwrapped row (the #36 cut).
+        let reportWidth = width.isFinite ? width : (proposal.width ?? .infinity)
+        return CGSize(width: reportWidth, height: totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let rows = computeRows(subviews: subviews, maxWidth: bounds.width)
+        let width = maxWidth ?? bounds.width
+        let rows = computeRows(subviews: subviews, maxWidth: width)
         var y = bounds.minY
 
         for row in rows {

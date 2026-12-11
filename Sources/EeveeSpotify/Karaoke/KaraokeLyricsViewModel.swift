@@ -32,9 +32,14 @@ final class KaraokeLyricsViewModel: ObservableObject {
     }
 
     private func apply(_ lyrics: KaraokeLyricsDto?) {
-        self.lyrics = lyrics
-        let songIsRTL = lyrics?.isRTL ?? false
-        layouts = lyrics?.lines.map { line in
+        // Display copy: Traditional lyrics show as Simplified (Brandy:
+        // "歌词繁体自动转换简体"). Converted once here, when the lyrics
+        // load — not per frame — and only this displayed copy changes;
+        // matching and the stored/cache copy keep the original text.
+        let display = lyrics?.simplifiedForDisplay
+        self.lyrics = display
+        let songIsRTL = display?.isRTL ?? false
+        layouts = display?.lines.map { line in
             let direction = line.strongDirection
             return KaraokeLineLayout(words: line.words, isRTL: direction.map { $0 == .rightToLeft } ?? songIsRTL)
         } ?? []
