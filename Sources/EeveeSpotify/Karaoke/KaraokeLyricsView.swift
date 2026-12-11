@@ -66,12 +66,24 @@ struct KaraokeLyricsView: View {
     private var isLandscape: Bool { screenWidth > screenHeight }
 
     var body: some View {
-        ZStack {
+        // topLeading, NOT the default center: the blurred background's
+        // scaledToFill image reports a layout size LARGER than the
+        // screen (aspect-fill covers the proposal), which grew this
+        // ZStack past the screen width and center-aligned the whole
+        // content block ~47pt to the right — pale strip down the left
+        // edge, cover/title/lyrics overflowing the right, drag handle
+        // off-center (Brandy #41/#44: 你找不到边吗). Pinning the stack
+        // to the top-leading corner and fixing the background to the
+        // exact screen size keeps every edge where the layout math
+        // puts it.
+        ZStack(alignment: .topLeading) {
             // The blurred-cover background. Always KaraokeBackgroundView —
             // the Liquid Glass background used to replace it entirely on
             // iOS 26+ (glass over the underlying player), which is why #35
             // showed a muddy brown wash instead of the blurred cover.
             KaraokeBackgroundView(coverLoader: coverLoader)
+                .frame(width: screenWidth, height: screenHeight)
+                .clipped()
             if let lyrics = model.lyrics {
                 if isLandscape {
                     landscapeContent(lyrics: lyrics, layouts: model.layouts)
@@ -90,6 +102,12 @@ struct KaraokeLyricsView: View {
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .onAppear { loadCover(); refreshHeader(); showBadgeTemporarily() }
+        .onReceive(coverLoader.$image) { image in
+            // Edge-alignment evidence for the debug log: exact screen
+            // size, safe insets, and cover aspect the layout used.
+            let img = image.map { "\(Int($0.size.width))x\(Int($0.size.height))" } ?? "none"
+            writeDebugLog("[Karaoke] layout screen=\(Int(screenWidth))x\(Int(screenHeight)) insets t=\(Int(safeInsets.top)) l=\(Int(safeInsets.left)) b=\(Int(safeInsets.bottom)) r=\(Int(safeInsets.right)) cover=\(img) landscape=\(isLandscape)")
+        }
         .onChange(of: model.trackId) { _ in loadCover(); refreshHeader(); showBadgeTemporarily() }
         .onChange(of: model.lyrics?.coverArtURL) { _ in loadCover() }
         .onReceive(headerTimer) { _ in refreshHeader() }
@@ -110,24 +128,26 @@ struct KaraokeLyricsView: View {
     /// Portrait (LyricsNow): big cover across the top (~50% of the height),
     /// title/artist + controls row below it, lyrics scrolling underneath,
     /// source badge floating at the bottom.
-    /// The cover's fitted size inside a max box, from the real image
-    /// aspect (square until the image loads). The cover FRAME is exactly
-    /// this size, so the image edges ARE the frame edges — flush with
-    /// the screen edge, no pale strip on one side and crop on the other
-    /// (Brandy #41: 你找不到边吗). Whole image, never cropped.
-    private func fittedCoverSize(maxWidth: CGFloat, maxHeight: CGFloat) -> CGSize {
+    /// The cover's size from the real image aspect (square until the
+    /// image loads). Portrait: width is EXACTLY the screen width —
+    /// flush left/right/top, whole image, height follows the aspect.
+    /// Landscape: height is EXACTLY the screen height — flush
+    /// left/top/bottom, whole image, width follows the aspect (capped
+    /// only if a very wide image would leave no room for lyrics).
+    /// No fitted-inside-a-box sizing: a height-bound fit in portrait
+    /// (or width-bound in landscape) leaves the cover narrower than
+    /// the screen with background showing at the edge (Brandy #44).
+    private var coverAspect: CGFloat {
         let imageSize = coverLoader.image?.size ?? CGSize(width: 1, height: 1)
-        let scale = min(maxWidth / max(imageSize.width, 1), maxHeight / max(imageSize.height, 1))
-        return CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        return max(imageSize.height, 1) / max(imageSize.width, 1)
     }
 
     private func portraitContent(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout]) -> some View {
-        // Cover flush full-width at the top: frame = fitted image size,
-        // left-aligned in the stack so its left/right/top edges are the
-        // screen edges. Title row and lyrics share the same width.
-        let cover = fittedCoverSize(maxWidth: screenWidth, maxHeight: screenHeight * 0.55)
+        // Cover flush full-width at the top; title row and lyrics
+        // share the same width, same 20pt margins.
+        let coverHeight = screenWidth * coverAspect
         return VStack(alignment: .leading, spacing: 0) {
-            coverView(width: cover.width, height: cover.height, isLandscape: false)
+            coverView(width: screenWidth, height: coverHeight, isLandscape: false)
             titleRow
                 .frame(width: screenWidth)
                 .gesture(dismissDrag)
@@ -143,13 +163,20 @@ struct KaraokeLyricsView: View {
     /// title/artist + controls at the top right, lyrics scrolling on the
     /// right, source badge floating at the bottom of the right column.
     private func landscapeContent(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout]) -> some View {
-        // Cover flush on the left: frame = fitted image size inside the
-        // left half, so its left/top/bottom edges are the screen edges.
-        // The lyrics column takes exactly the remaining width.
-        let cover = fittedCoverSize(maxWidth: screenWidth * 0.5, maxHeight: screenHeight)
-        let columnWidth = max(0, screenWidth - cover.width)
+        // Cover flush on the left, full screen height; the lyrics
+        // column takes exactly the remaining width. Only a very wide
+        // image (width would leave < 240pt for lyrics) scales down,
+        // keeping the whole image visible.
+        var coverWidth = screenHeight / coverAspect
+        var coverHeight = screenHeight
+        let maxCoverWidth = max(0, screenWidth - 240)
+        if coverWidth > maxCoverWidth {
+            coverWidth = maxCoverWidth
+            coverHeight = coverWidth * coverAspect
+        }
+        let columnWidth = max(0, screenWidth - coverWidth)
         return HStack(alignment: .top, spacing: 0) {
-            coverView(width: cover.width, height: cover.height, isLandscape: true)
+            coverView(width: coverWidth, height: coverHeight, isLandscape: true)
             VStack(spacing: 0) {
                 titleRow
                     .gesture(dismissDrag)

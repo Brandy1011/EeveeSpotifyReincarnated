@@ -46,10 +46,19 @@ struct KaraokeBackgroundView: View {
             // subtle scrim for readability instead.
             if let image = effectiveImage,
                image.size.width > 1, image.size.height > 1 {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .blur(radius: 90)
+                // Color.clear sizes the layer; the fill image is an
+                // overlay so its aspect-fill layout size (which can
+                // exceed the proposal) can never grow this view past
+                // the screen and shove the lyrics content off-edge
+                // (Brandy #41/#44 left pale strip).
+                Color.clear
+                    .overlay(
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .blur(radius: 90)
+                    )
+                    .clipped()
                     .ignoresSafeArea()
             }
         }
