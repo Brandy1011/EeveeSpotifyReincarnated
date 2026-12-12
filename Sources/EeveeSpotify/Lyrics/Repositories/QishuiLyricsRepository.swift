@@ -2,39 +2,49 @@ import Foundation
 
 /// Qishui Music （汽水音乐） lyrics — the first-priority provider.
 ///
-/// Search uses Qishui's official search APIs (PC web search first, Android
-/// search as fallback); lyrics come from the `seo_track` endpoint, which
-/// returns full track info plus REAL word-timed lyrics with no login, no
-/// cookie and no signature. The old track-page `_ROUTER_DATA` scrape is
-/// dead (client-side rendered, empty loader data) and is removed.
+/// Search uses Qishui's PC search API in its signed LunaPC form: the
+/// request is signed by an external signer service (X-Helios / X-Medusa
+/// headers, see `signSearchRequest`) before it is sent. Lyrics come from
+/// the `seo_track` endpoint, which returns full track info plus REAL
+/// word-timed lyrics with no login, no cookie and no signature. The old
+/// track-page `_ROUTER_DATA` scrape is dead (client-side rendered, empty
+/// loader data) and is removed.
 ///
-/// NOTE: search returns an empty body from overseas IPs (most likely
-/// geo-blocked); it is expected to work from a China IP. On-device logs
-/// (2026-12-12) showed every endpoint answering status=200 bytes=0 in
-/// ~0.5 s — a silent rejection, not a timeout — and retrying it burned
-/// the whole 12 s automatic-chain budget. Playback therefore treats
-/// PC+Android both-empty as "Qishui unavailable": fast-abort to the next
-/// provider and circuit-break Qishui for 10 minutes. Every failure here
-/// falls back to QQ Music, then NetEase, then Kugou.
+/// Unsigned search (the old PC web form and the Android form) answers
+/// status=200 bytes=0 on device (2026-12-12 logs) — a silent rejection,
+/// not a timeout — so those forms are gone: with signing disabled or
+/// failing, Qishui is skipped outright instead of burning the chain
+/// budget on requests that cannot succeed. A signed search that still
+/// answers empty keeps the old treatment in playback: fast-abort to the
+/// next provider and circuit-break Qishui for 10 minutes. Signer-service
+/// failures do NOT trip that circuit (the search itself never ran).
+/// Every failure here falls back to QQ Music, then NetEase, then Kugou.
 final class QishuiLyricsRepository: LyricsRepository {
     static let shared = QishuiLyricsRepository()
 
     private static let pcSearchBase = "https://api.qishui.com/luna/pc/search/track"
-    private static let androidSearchBase = "https://api.qishui.com/luna/search/track"
     private static let seoTrackBase = "https://beta-luna.douyin.com/luna/h5/seo_track"
 
     private static let browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-    private static let androidUA = "com.luna.music/100198030 (Linux; U; Android 15; zh_CN_#Hans; ABR-AL80; Build/V417IR;tt-ok/3.12.13.19)"
+    /// LunaPC client identity for the signed search, matching the signer
+    /// plugin's PC request shape (fulianbaoBear/ypm-plugin-qishui).
+    private static let pcUA = "LunaPC/3.3.0(359450208)"
+
+    /// Signer-service request timeout. Signing is one small POST; if it
+    /// cannot answer in 3 s the chain moves on without Qishui.
+    private static let signerTimeout: TimeInterval = 3.0
 
     private let qqFallback = QQMusicLyricsRepository.shared
 
-    /// Playback budget for the whole Qishui stage (search + seo_track).
-    /// The automatic chain's caller stops waiting at 12 s, so Qishui gets
-    /// 4 s and QQ/NetEase/Kugou keep the rest. Downloads and manual
-    /// matching are not budget-capped (no 12 s caller there).
-    private static let playbackBudget: TimeInterval = 4.0
+    /// Playback budget for the whole Qishui stage (sign + search +
+    /// seo_track). The automatic chain's caller stops waiting at 12 s.
+    /// Signing added a round trip ahead of search, so the stage gets 6 s
+    /// (was 4 s unsigned) and QQ/NetEase/Kugou keep the other half.
+    /// Downloads and manual matching are not budget-capped (no 12 s
+    /// caller there).
+    private static let playbackBudget: TimeInterval = 6.0
 
-    /// How long Qishui is skipped after PC+Android both answer empty.
+    /// How long Qishui is skipped after a signed search answers empty.
     private static let emptyBodyCircuitDuration: TimeInterval = 600
 
     /// Aborts the Qishui stage immediately (no more keyword forms) and
@@ -42,10 +52,17 @@ final class QishuiLyricsRepository: LyricsRepository {
     private enum QishuiChainAbort: Error, CustomStringConvertible {
         case emptyBodyCircuit
         case budgetExceeded
+        /// Signing is disabled in settings; unsigned search cannot work.
+        case signerDisabled
+        /// The signer service failed/timed out/answered nonsense. Not an
+        /// empty-body rejection, so it never trips the circuit.
+        case signerUnavailable
         var description: String {
             switch self {
-            case .emptyBodyCircuit: return "Qishui empty-body circuit (PC+Android both bytes=0)"
+            case .emptyBodyCircuit: return "Qishui empty-body circuit (signed search bytes=0)"
             case .budgetExceeded: return "Qishui playback budget exceeded"
+            case .signerDisabled: return "Qishui signer disabled in settings"
+            case .signerUnavailable: return "Qishui signer service unavailable"
             }
         }
     }
@@ -70,7 +87,7 @@ final class QishuiLyricsRepository: LyricsRepository {
         circuitLock.lock()
         emptyBodyBlockedUntil = Date().addingTimeInterval(Self.emptyBodyCircuitDuration)
         circuitLock.unlock()
-        writeDebugLog("[汽水音乐] empty-body circuit tripped (PC+Android both bytes=0); skipping Qishui for \(Int(Self.emptyBodyCircuitDuration))s")
+        writeDebugLog("[汽水音乐] empty-body circuit tripped (signed search bytes=0); skipping Qishui for \(Int(Self.emptyBodyCircuitDuration))s")
     }
 
     /// A well-formed search answer proves the server is talking again.
@@ -81,23 +98,35 @@ final class QishuiLyricsRepository: LyricsRepository {
     }
 
     private let searchSession: URLSession
+    private let signerSession: URLSession
     private let seoSession: URLSession
 
     private init() {
-        // Search: 10 s per attempt. 5 s proved too tight on weak networks
-        // (search timed out and the whole Qishui chain was skipped); the
-        // retry budget in searchTracks caps the total cost instead.
+        // Signed search: 10 s per attempt. 5 s proved too tight on weak
+        // networks (search timed out and the whole Qishui chain was
+        // skipped); the retry budget in searchTracks caps the total cost
+        // instead. No session-level headers: the request must carry
+        // exactly the headers that were signed (LunaPC UA, x-luna-*,
+        // X-Helios/X-Medusa), nothing extra like a browser UA or Accept.
         let searchConfig = URLSessionConfiguration.default
-        searchConfig.httpAdditionalHeaders = [
-            "User-Agent": Self.browserUA,
-            "Accept": "application/json",
-        ]
         searchConfig.timeoutIntervalForRequest = 10
         searchConfig.timeoutIntervalForResource = 10
         searchConfig.allowsExpensiveNetworkAccess = true
         searchConfig.allowsConstrainedNetworkAccess = true
         searchConfig.waitsForConnectivity = false
         searchSession = URLSession(configuration: searchConfig)
+
+        // Signer service: 3 s, fail fast to the next provider. The
+        // default service is plain HTTP on a bare IP; the host app's
+        // Info.plist already sets NSAllowsArbitraryLoads=true, so ATS
+        // does not block it.
+        let signerConfig = URLSessionConfiguration.default
+        signerConfig.timeoutIntervalForRequest = Self.signerTimeout
+        signerConfig.timeoutIntervalForResource = Self.signerTimeout
+        signerConfig.allowsExpensiveNetworkAccess = true
+        signerConfig.allowsConstrainedNetworkAccess = true
+        signerConfig.waitsForConnectivity = false
+        signerSession = URLSession(configuration: signerConfig)
 
         // seo_track: 8 s.
         let seoConfig = URLSessionConfiguration.default
@@ -116,8 +145,10 @@ final class QishuiLyricsRepository: LyricsRepository {
     /// Synchronous fetch that honours the tweak's download gating, mirroring
     /// `MetingLyricsRepository.fetchData`. Also returns the HTTP status code
     /// (when there is one) so search attempts can log it.
-    private func fetchData(from url: URL, session: URLSession, headers: [String: String]? = nil, timeout: TimeInterval? = nil) throws -> (data: Data, statusCode: Int?) {
+    private func fetchData(from url: URL, session: URLSession, headers: [String: String]? = nil, timeout: TimeInterval? = nil, method: String = "GET", body: Data? = nil) throws -> (data: Data, statusCode: Int?) {
         var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.httpBody = body
         if let timeout {
             request.timeoutInterval = timeout
         }
@@ -163,91 +194,243 @@ final class QishuiLyricsRepository: LyricsRepository {
         var coverURL: String?
     }
 
-    /// PC web search (no signature needed). Params match the public
-    /// music-lib implementation exactly.
-    private func pcSearchURL(keyword: String) -> URL? {
-        var components = URLComponents(string: Self.pcSearchBase)!
-        components.queryItems = [
-            URLQueryItem(name: "q", value: keyword),
-            URLQueryItem(name: "cursor", value: "0"),
-            URLQueryItem(name: "count", value: "10"),
-            URLQueryItem(name: "search_id", value: UUID().uuidString),
-            URLQueryItem(name: "search_method", value: "input"),
-            URLQueryItem(name: "debug_params", value: ""),
-            URLQueryItem(name: "from_search_id", value: ""),
-            URLQueryItem(name: "search_scene", value: ""),
-            URLQueryItem(name: "aid", value: "386088"),
-            URLQueryItem(name: "device_platform", value: "web"),
-            URLQueryItem(name: "channel", value: "pc_web"),
-        ]
-        return components.url
+    /// Stable LunaPC device/install identifiers, generated once and kept
+    /// in UserDefaults like the signer plugin persists its identity
+    /// (16-digit device_id, 15-digit iid, first digit non-zero). The
+    /// signed form presents one consistent device instead of fresh
+    /// random IDs per request.
+    private static let deviceIdDefaultsKey = "qishuiSignerDeviceId"
+    private static let installIdDefaultsKey = "qishuiSignerInstallId"
+    private let identityLock = NSLock()
+
+    private func pcIdentity() -> (deviceId: String, installId: String) {
+        identityLock.lock()
+        defer { identityLock.unlock() }
+        let defaults = UserDefaults.standard
+        func storedOrCreate(_ key: String, digits: Int) -> String {
+            if let saved = defaults.string(forKey: key),
+               saved.count == digits, saved.allSatisfy(\.isNumber),
+               !saved.hasPrefix("0") {
+                return saved
+            }
+            var value = String(Int.random(in: 1...8))
+            while value.count < digits {
+                value += String(Int.random(in: 0...9))
+            }
+            defaults.set(value, forKey: key)
+            return value
+        }
+        return (
+            storedOrCreate(Self.deviceIdDefaultsKey, digits: 16),
+            storedOrCreate(Self.installIdDefaultsKey, digits: 15)
+        )
     }
 
-    /// One set of Android device identifiers for the search fallback.
-    private struct AndroidIDs {
-        var cdid: String
-        var iid: String
-        var deviceId: String
+    /// application/x-www-form-urlencoded encoding, matching the JS
+    /// URLSearchParams serializer the signer plugin builds its URL with
+    /// (space as '+', only [A-Za-z0-9*._-] left literal). The signer
+    /// signs this exact URL string and the search then fetches it
+    /// verbatim, so the two must not drift apart.
+    private static func formEncoded(_ value: String) -> String {
+        var result = ""
+        for byte in value.utf8 {
+            switch byte {
+            // A-Z, a-z, 0-9, '*', '-', '.', '_'
+            case 0x41...0x5A, 0x61...0x7A, 0x30...0x39, 0x2A, 0x2D, 0x2E, 0x5F:
+                result.append(Character(UnicodeScalar(byte)))
+            case 0x20:
+                result.append("+")
+            default:
+                result += String(format: "%%%02X", byte)
+            }
+        }
+        return result
     }
 
-    /// Device ID pool for the Android search, rotated across retries so a
-    /// single risk-controlled ID does not kill the whole fallback. The
-    /// first entry is the fixed ID set from the public music-lib
-    /// implementation (the one known to return results); the other two are
-    /// constructed in the same format and are NOT verified against the
-    /// server — they only get used when the earlier IDs already failed.
-    /// (Random UUID device IDs return an empty body — the server wants
-    /// stable, plausible device identifiers.)
-    private static let androidIDPool: [AndroidIDs] = [
-        AndroidIDs(cdid: "46556f98-1720-4248-83da-62b74b60b46a",
-                   iid: "2204957404569386", deviceId: "2204957404565290"),
-        AndroidIDs(cdid: "7c2a91d4-5b3e-4f08-9a61-2d84c6e05b37",
-                   iid: "2204957404571042", deviceId: "2204957404568147"),
-        AndroidIDs(cdid: "b9183f6a-84d2-47c5-ae90-51f3d729c8e4",
-                   iid: "2204957404572871", deviceId: "2204957404570193"),
-    ]
-
-    /// Android search with fixed numeric device IDs (see androidIDPool).
-    private func androidSearchURL(keyword: String, ids: AndroidIDs) -> URL? {
-        var components = URLComponents(string: Self.androidSearchBase)!
-        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
-        components.queryItems = [
-            URLQueryItem(name: "device_platform", value: "android"),
-            URLQueryItem(name: "os", value: "android"),
-            URLQueryItem(name: "ssmix", value: "a"),
-            URLQueryItem(name: "cdid", value: ids.cdid),
-            URLQueryItem(name: "channel", value: "xiaomi_8478_64"),
-            URLQueryItem(name: "aid", value: "386088"),
-            URLQueryItem(name: "app_name", value: "luna"),
-            URLQueryItem(name: "version_code", value: "100198030"),
-            URLQueryItem(name: "version_name", value: "19.8.0"),
-            URLQueryItem(name: "manifest_version_code", value: "100198030"),
-            URLQueryItem(name: "update_version_code", value: "100198030"),
-            URLQueryItem(name: "resolution", value: "1080*1920"),
-            URLQueryItem(name: "dpi", value: "480"),
-            URLQueryItem(name: "device_type", value: "ABR-AL80"),
-            URLQueryItem(name: "device_brand", value: "HUAWEI"),
-            URLQueryItem(name: "language", value: "zh"),
-            URLQueryItem(name: "os_api", value: "35"),
-            URLQueryItem(name: "os_version", value: "15"),
-            URLQueryItem(name: "ac", value: "wifi"),
-            URLQueryItem(name: "device_model", value: "ABR-AL80"),
-            URLQueryItem(name: "tz_name", value: "Asia/Shanghai"),
-            URLQueryItem(name: "tz_offset", value: "28800"),
-            URLQueryItem(name: "package", value: "com.luna.music"),
-            URLQueryItem(name: "iid", value: ids.iid),
-            URLQueryItem(name: "device_id", value: ids.deviceId),
-            URLQueryItem(name: "_rticket", value: String(nowMs)),
-            URLQueryItem(name: "q", value: keyword),
-            URLQueryItem(name: "cursor", value: "0"),
-            URLQueryItem(name: "count", value: "10"),
+    /// The unsigned LunaPC search request (URL + headers) exactly as the
+    /// signer plugin shapes it, ready to be signed: query parameters
+    /// sorted by key, LunaPC UA and x-luna-* headers, no cookie.
+    private func pcSearchRequest(keyword: String) -> (url: URL, headers: [String: String])? {
+        let identity = pcIdentity()
+        let query: [(String, String)] = [
+            ("aid", "386088"),
+            ("app_name", "luna_pc"),
+            ("region", "cn"),
+            ("geo_region", "cn"),
+            ("os_region", "cn"),
+            ("sim_region", ""),
+            ("device_id", identity.deviceId),
+            ("cdid", ""),
+            ("iid", identity.installId),
+            ("version_name", "3.3.0"),
+            ("version_code", "30030000"),
+            ("channel", "official"),
+            ("build_mode", "master"),
+            ("network_carrier", ""),
+            ("ac", "wifi"),
+            ("tz_name", "Asia/Shanghai"),
+            ("resolution", ""),
+            ("device_platform", "windows"),
+            ("device_type", "Windows"),
+            ("os_version", "Windows 11"),
+            ("fp", identity.deviceId),
+            ("q", keyword),
+            ("cursor", "0"),
+            ("count", "20"),
         ]
-        return components.url
+        let queryString = query
+            .sorted { $0.0 < $1.0 }
+            .map { "\(Self.formEncoded($0.0))=\(Self.formEncoded($0.1))" }
+            .joined(separator: "&")
+        guard let url = URL(string: "\(Self.pcSearchBase)?\(queryString)") else {
+            return nil
+        }
+        let headers = [
+            "User-Agent": Self.pcUA,
+            "x-luna-background-type": "foreground",
+            "x-luna-is-background-req": "0",
+            "x-luna-is-local-user": "1",
+        ]
+        return (url, headers)
+    }
+
+    /// Signature headers for one search request, plus the optional
+    /// msToken/a_bogus query values the signer may return.
+    private struct SearchSignature {
+        var headers: [String: String]
+        var msToken: String?
+        var aBogus: String?
+    }
+
+    /// Resolves the configured signer endpoint. A bare host[:port][/path]
+    /// gets http:// prepended (plugin behaviour); anything that is not a
+    /// plain http(s) URL without embedded credentials is rejected.
+    private static func signerEndpoint(from configured: String) -> URL? {
+        let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let candidate = trimmed.contains("://") ? trimmed : "http://" + trimmed
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              let url = components.url else {
+            return nil
+        }
+        return url
+    }
+
+    /// Asks the signer service to sign one search request:
+    /// POST {url, method, body, headers, ts_ms} with a Bearer token,
+    /// expecting {ok, headers: {X-Helios, X-Medusa}, ...}. Any failure
+    /// (bad config, transport, timeout, non-200, malformed body) throws
+    /// `QishuiChainAbort.signerUnavailable` so the stage falls straight
+    /// through to QQ/NetEase/Kugou — no unsigned retry, and no
+    /// empty-body circuit (the search never ran). Cancellation and an
+    /// exhausted playback budget keep their own aborts. Signature values
+    /// and the token are never logged, only status/elapsed/lengths.
+    private func signSearchRequest(
+        url: URL, headers: [String: String], options: LyricsOptions,
+        form: String, keyword: String, deadline: Date?
+    ) throws -> SearchSignature {
+        let started = Date()
+        func fail(_ reason: String) -> QishuiChainAbort {
+            let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
+            writeDebugLog("[汽水音乐] signer failed form=\(form) keyword='\(keyword)' reason=\(reason) elapsed=\(elapsedMs)ms; falling through to QQ/NetEase/Kugou (no empty-body circuit)")
+            return .signerUnavailable
+        }
+        if let deadline, deadline.timeIntervalSinceNow <= 0 {
+            writeDebugLog("[汽水音乐] playback budget \(Self.playbackBudget)s exceeded before signer form=\(form) keyword='\(keyword)'; falling through to QQ/NetEase/Kugou")
+            throw QishuiChainAbort.budgetExceeded
+        }
+        guard let endpoint = Self.signerEndpoint(from: options.qishuiSignerURL) else {
+            throw fail("invalid signer URL in settings")
+        }
+        let payload: [String: Any] = [
+            "url": url.absoluteString,
+            "method": "GET",
+            "body": "",
+            "headers": headers,
+            "ts_ms": Int(Date().timeIntervalSince1970 * 1000),
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            throw fail("could not encode sign request")
+        }
+        var signHeaders = ["Content-Type": "application/json"]
+        let token = options.qishuiSignerToken
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            signHeaders["Authorization"] = "Bearer \(token)"
+        }
+        let timeout = deadline
+            .map { min(Self.signerTimeout, max(0.1, $0.timeIntervalSinceNow)) }
+            ?? Self.signerTimeout
+        let data: Data
+        let statusCode: Int?
+        do {
+            (data, statusCode) = try fetchData(
+                from: endpoint, session: signerSession, headers: signHeaders,
+                timeout: timeout, method: "POST", body: body
+            )
+        } catch {
+            if (error as? URLError)?.code == .cancelled {
+                throw URLError(.cancelled)
+            }
+            if let deadline, deadline.timeIntervalSinceNow <= 0 {
+                writeDebugLog("[汽水音乐] playback budget \(Self.playbackBudget)s exceeded during signer form=\(form) keyword='\(keyword)'; falling through to QQ/NetEase/Kugou")
+                throw QishuiChainAbort.budgetExceeded
+            }
+            throw fail("transport error=\(error)")
+        }
+        guard statusCode == 200 else {
+            throw fail("status=\(statusCode.map(String.init) ?? "-") bytes=\(data.count)")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["ok"] as? NSNumber)?.boolValue != false else {
+            throw fail("malformed signer response bytes=\(data.count)")
+        }
+        // Headers may sit under "headers" or at the top level; the nested
+        // copy wins (plugin merge order). Keys are case-insensitive.
+        var merged: [String: Any] = [:]
+        for (key, value) in json {
+            merged[key.lowercased()] = value
+        }
+        if let nested = json["headers"] as? [String: Any] {
+            for (key, value) in nested {
+                merged[key.lowercased()] = value
+            }
+        }
+        func headerValue(_ name: String) -> String? {
+            guard let value = merged[name] as? String, !value.isEmpty,
+                  !value.contains("\r"), !value.contains("\n") else {
+                return nil
+            }
+            return value
+        }
+        guard let helios = headerValue("x-helios"),
+              let medusa = headerValue("x-medusa") else {
+            throw fail("signer response missing X-Helios/X-Medusa bytes=\(data.count)")
+        }
+        let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
+        let signerElapsed = (json["elapsed_ms"] as? NSNumber)
+            .map { " signerElapsed=\($0.intValue)ms" } ?? ""
+        writeDebugLog("[汽水音乐] signer ok form=\(form) keyword='\(keyword)' status=200 elapsed=\(elapsedMs)ms\(signerElapsed) heliosLen=\(helios.count) medusaLen=\(medusa.count)")
+        func optionalQueryValue(_ key: String) -> String? {
+            guard let value = json[key] as? String, !value.isEmpty else {
+                return nil
+            }
+            return value
+        }
+        return SearchSignature(
+            headers: ["X-Helios": helios, "X-Medusa": medusa],
+            msToken: optionalQueryValue("ms_token"),
+            aBogus: optionalQueryValue("a_bogus")
+        )
     }
 
     /// Parses a search response body into tracks. Returns an empty list
     /// (not an error) when the body is empty, so the caller can try the
-    /// next search form.
+    /// next keyword form.
     private func tracks(from data: Data) -> [QishuiTrack] {
         guard !data.isEmpty,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -276,11 +459,11 @@ final class QishuiLyricsRepository: LyricsRepository {
         /// Tracks found.
         case tracks([QishuiTrack])
         /// Transport error, timeout or error payload — worth one more
-        /// attempt (next retry / endpoint / device ID).
+        /// attempt (re-signed from scratch).
         case retryable
-        /// Empty body (status=200 bytes=0): the silent-rejection
-        /// signature. Retrying the same endpoint never helped on device;
-        /// PC empty + Android empty aborts the Qishui stage outright.
+        /// Empty body (status=200 bytes=0) from the signed search: the
+        /// silent-rejection signature. In playback it aborts the Qishui
+        /// stage outright and trips the circuit.
         case emptyBody
         /// The playback budget for the Qishui stage ran out.
         case budgetExceeded
@@ -326,9 +509,9 @@ final class QishuiLyricsRepository: LyricsRepository {
             // Empty body is the silent-rejection signature (see header).
             if data.isEmpty { return .emptyBody }
             writeDebugLog("[汽水音乐] \(label) search form=\(form) keyword='\(keyword)' no tracks. Body: \(String(data: data, encoding: .utf8)?.prefix(200) ?? "<non-utf8>")")
-            // An error payload (status_code != 0, e.g. a risk-controlled
-            // device ID) or an unparseable body may succeed on the next
-            // endpoint / ID; a well-formed empty result will not.
+            // An error payload (status_code != 0) or an unparseable body
+            // may succeed on one re-signed retry; a well-formed empty
+            // result will not.
             if Self.isErrorBody(data) { return .retryable }
             clearEmptyBodyCircuit()
             return .exhausted
@@ -345,73 +528,75 @@ final class QishuiLyricsRepository: LyricsRepository {
     /// shapes vary: ids may be strings or numbers, artists may be objects
     /// or plain strings.
     ///
-    /// Endpoint order per keyword form: PC -> PC retry -> Android (one
-    /// attempt per ID in androidIDPool, rotated). Retries (0.5 s apart)
-    /// happen on transport error / timeout / error payload; a well-formed
-    /// answer with no tracks moves straight to the next endpoint.
+    /// One signed PC search per attempt: build the LunaPC request, sign
+    /// it (3 s cap), then fetch it with X-Helios/X-Medusa added and any
+    /// msToken/a_bogus the signer returned appended to the query (plugin
+    /// order). A retryable answer (transport error / error payload) gets
+    /// one more attempt 0.5 s later, re-signed from scratch; a
+    /// well-formed answer with no tracks moves to the next keyword form.
     ///
-    /// Playback fast-abort: an empty body is a silent rejection, so in
-    /// playback (`playbackPolicy`) a PC empty body skips the PC retry and
-    /// goes straight to Android, and PC empty + Android empty trips the
-    /// 10-minute circuit and throws `QishuiChainAbort` — no remaining
-    /// keyword forms are tried. Network errors/timeouts keep the retry
-    /// behaviour above, bounded by `deadline` (the 4 s Qishui stage
-    /// budget). Downloads/manual search pass no deadline and no playback
-    /// policy, keeping the old 2 PC + 3 Android = 5 requests per form.
-    /// Returns an empty list when every endpoint failed without aborting;
+    /// Signing disabled or failing throws a chain abort immediately —
+    /// unsigned search answers empty, so there is no fallback form to
+    /// try, and signer failure does not trip the empty-body circuit.
+    /// Playback fast-abort: a signed search answering empty body is the
+    /// silent-rejection signature, so in playback (`playbackPolicy`) it
+    /// trips the 10-minute circuit and throws — no remaining keyword
+    /// forms are tried. Downloads/manual search pass no deadline and no
+    /// playback policy: an empty body just ends that form. Returns an
+    /// empty list when search found nothing without aborting;
     /// cancellation and chain aborts throw.
     private func searchTracks(
-        _ keyword: String, form: String,
+        _ keyword: String, form: String, options: LyricsOptions,
         deadline: Date? = nil, playbackPolicy: Bool = false
     ) throws -> [QishuiTrack] {
-        var pcEmptyBody = false
-        if let url = pcSearchURL(keyword: keyword) {
-            pcAttempts: for attempt in 1...2 {
-                switch searchAttempt(label: "PC#\(attempt)", form: form, keyword: keyword, url: url, deadline: deadline) {
-                case .tracks(let found):
-                    return found
-                case .emptyBody:
-                    pcEmptyBody = true
-                    // Silent rejection: a PC retry answers empty too.
-                    if playbackPolicy { break pcAttempts }
-                    if attempt == 1 { Thread.sleep(forTimeInterval: 0.5) }
-                case .retryable:
-                    if attempt == 1, deadline.map({ $0.timeIntervalSinceNow > 0.5 }) ?? true {
-                        Thread.sleep(forTimeInterval: 0.5)
-                    }
-                case .exhausted:
-                    break pcAttempts
-                case .budgetExceeded:
-                    throw QishuiChainAbort.budgetExceeded
-                case .cancelled:
-                    throw URLError(.cancelled)
-                }
-            }
+        guard options.qishuiSignerEnabled else {
+            writeDebugLog("[汽水音乐] signer disabled in settings; skipping Qishui search form=\(form) keyword='\(keyword)', falling through to QQ/NetEase/Kugou")
+            throw QishuiChainAbort.signerDisabled
         }
-        for (index, ids) in Self.androidIDPool.enumerated() {
-            guard let url = androidSearchURL(keyword: keyword, ids: ids) else { continue }
-            switch searchAttempt(label: "Android#\(index + 1)", form: form, keyword: keyword, url: url, headers: [
-                "User-Agent": Self.androidUA,
-                "Content-Type": "application/json; charset=UTF-8",
-            ], deadline: deadline) {
+        for attempt in 1...2 {
+            guard let request = pcSearchRequest(keyword: keyword) else {
+                writeDebugLog("[汽水音乐] could not build PC search URL form=\(form) keyword='\(keyword)'")
+                return []
+            }
+            // Signer failure, cancellation and budget exhaustion throw
+            // out of here as chain aborts.
+            let signature = try signSearchRequest(
+                url: request.url, headers: request.headers, options: options,
+                form: form, keyword: keyword, deadline: deadline
+            )
+            var urlString = request.url.absoluteString
+            if let msToken = signature.msToken {
+                urlString += "&msToken=\(Self.formEncoded(msToken))"
+            }
+            if let aBogus = signature.aBogus {
+                urlString += "&a_bogus=\(Self.formEncoded(aBogus))"
+            }
+            guard let url = URL(string: urlString) else {
+                return []
+            }
+            var headers = request.headers
+            for (key, value) in signature.headers {
+                headers[key] = value
+            }
+            switch searchAttempt(
+                label: "PC-signed#\(attempt)", form: form, keyword: keyword,
+                url: url, headers: headers, deadline: deadline
+            ) {
             case .tracks(let found):
                 return found
             case .emptyBody:
-                if playbackPolicy && pcEmptyBody {
-                    writeDebugLog("[汽水音乐] fast-abort form=\(form) keyword='\(keyword)': PC+Android both empty body, skipping remaining Qishui attempts")
+                if playbackPolicy {
+                    writeDebugLog("[汽水音乐] fast-abort form=\(form) keyword='\(keyword)': signed search empty body, skipping remaining Qishui attempts")
                     tripEmptyBodyCircuit()
                     throw QishuiChainAbort.emptyBodyCircuit
                 }
-                if index < Self.androidIDPool.count - 1 {
-                    Thread.sleep(forTimeInterval: 0.5)
-                }
+                writeDebugLog("[汽水音乐] signed search empty body form=\(form) keyword='\(keyword)', no tracks for this form")
+                return []
             case .retryable:
-                if index < Self.androidIDPool.count - 1,
-                   deadline.map({ $0.timeIntervalSinceNow > 0.5 }) ?? true {
+                if attempt == 1, deadline.map({ $0.timeIntervalSinceNow > 0.5 }) ?? true {
                     Thread.sleep(forTimeInterval: 0.5)
                 }
             case .exhausted:
-                writeDebugLog("[汽水音乐] Search form=\(form) keyword='\(keyword)' exhausted all endpoints")
                 return []
             case .budgetExceeded:
                 throw QishuiChainAbort.budgetExceeded
@@ -419,7 +604,7 @@ final class QishuiLyricsRepository: LyricsRepository {
                 throw URLError(.cancelled)
             }
         }
-        writeDebugLog("[汽水音乐] Search form=\(form) keyword='\(keyword)' exhausted all endpoints")
+        writeDebugLog("[汽水音乐] Search form=\(form) keyword='\(keyword)' exhausted signed PC attempts")
         return []
     }
 
@@ -673,7 +858,7 @@ final class QishuiLyricsRepository: LyricsRepository {
     /// Search candidates for the manual match UI. Qishui lyrics come
     /// from seo_track with real word timing, so hasWordTiming is true.
     func searchCandidates(keyword: String) throws -> [ManualMatchCandidate] {
-        let tracks = try searchTracks(keyword, form: "manual")
+        let tracks = try searchTracks(keyword, form: "manual", options: UserDefaults.lyricsOptions)
         return tracks.map { track in
             ManualMatchCandidate(
                 provider: .qishui,
@@ -697,7 +882,7 @@ final class QishuiLyricsRepository: LyricsRepository {
 
     // MARK: - LyricsRepository
 
-    private func qishuiLyrics(_ query: LyricsSearchQuery) throws -> LyricsDto {
+    private func qishuiLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
         // Playback runs under the caller's 12 s chain budget; downloads
         // (LyricsDownloadHTTP context) have their own pacing and keep the
         // uncapped retry behaviour.
@@ -711,11 +896,12 @@ final class QishuiLyricsRepository: LyricsRepository {
         let strippedTitle = query.title.strippedTrackTitle
 
         // Keyword forms, one round each: title+artist → title → artist.
-        // A failed search (blocked, timed out, empty/error body) no longer
-        // abandons the remaining forms — searchTracks already retried
-        // across endpoints, and a different keyword can still succeed
-        // (e.g. the combined form tripping a filter the title alone
-        // does not). Duplicate forms are skipped.
+        // A search that finds nothing does not abandon the remaining
+        // forms — a different keyword can still succeed (e.g. the
+        // combined form tripping a filter the title alone does not).
+        // Chain aborts (signer disabled/failed, empty-body circuit,
+        // budget) throw out of searchTracks and end the stage at once.
+        // Duplicate forms are skipped.
         let forms: [(label: String, keyword: String)] = [
             ("title+artist", "\(strippedTitle) \(query.primaryArtist)"),
             ("title", strippedTitle),
@@ -731,10 +917,10 @@ final class QishuiLyricsRepository: LyricsRepository {
                 throw QishuiChainAbort.budgetExceeded
             }
 
-            // Cancellation and chain aborts (empty-body circuit, budget)
+            // Cancellation and chain aborts (signer, circuit, budget)
             // throw; every other search failure comes back as an empty
             // list and the next form gets its round.
-            let tracks = try searchTracks(keyword, form: form.label, deadline: deadline, playbackPolicy: playbackPolicy)
+            let tracks = try searchTracks(keyword, form: form.label, options: options, deadline: deadline, playbackPolicy: playbackPolicy)
 
             guard let track = bestMatch(tracks: tracks, title: strippedTitle, artist: query.primaryArtist) else {
                 continue
@@ -793,7 +979,7 @@ final class QishuiLyricsRepository: LyricsRepository {
 
     func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
         do {
-            return try qishuiLyrics(query)
+            return try qishuiLyrics(query, options: options)
         } catch {
             // Any Qishui failure (blocked, empty, no match, no timed lyrics)
             // falls back to QQ Music, then NetEase, then Kugou — never a missing song by itself.

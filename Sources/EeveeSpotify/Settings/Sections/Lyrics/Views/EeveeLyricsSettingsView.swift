@@ -11,6 +11,7 @@ struct EeveeLyricsSettingsView: View {
             if viewModel.lyricsSource != .notReplaced {
                 hideOnErrorSection()
                 romanizedLyricsSection()
+                qishuiSignerSection()
                 
                 if viewModel.lyricsSource.supportsCustomLyricsView {
                     karaokeAppearanceSection()
@@ -82,6 +83,56 @@ struct EeveeLyricsSettingsView: View {
         }
     }
     
+    // Qishui search needs a signature; without one it answers empty and
+    // is skipped. Chinese copy is hardcoded like ManualLyricsMatchView.
+    @ViewBuilder private func qishuiSignerSection() -> some View {
+        Section {
+            Toggle(
+                "汽水签名",
+                isOn: $viewModel.lyricsOptions.qishuiSignerEnabled
+            )
+
+            if viewModel.lyricsOptions.qishuiSignerEnabled {
+                HStack {
+                    Text("签名服务地址")
+                    Spacer()
+                    TextField(
+                        "http://103.236.75.83:8899/sign",
+                        text: $viewModel.lyricsOptions.qishuiSignerURL
+                    )
+                    .multilineTextAlignment(.trailing)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .keyboardType(.URL)
+                }
+
+                HStack {
+                    Text("签名令牌")
+                    Spacer()
+                    SecureField(
+                        "令牌",
+                        text: $viewModel.lyricsOptions.qishuiSignerToken
+                    )
+                    .multilineTextAlignment(.trailing)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                }
+
+                if viewModel.lyricsOptions.qishuiSignerURL != LyricsOptions.defaultQishuiSignerURL
+                    || viewModel.lyricsOptions.qishuiSignerToken != LyricsOptions.defaultQishuiSignerToken {
+                    Button("恢复默认签名服务") {
+                        viewModel.lyricsOptions.qishuiSignerURL = LyricsOptions.defaultQishuiSignerURL
+                        viewModel.lyricsOptions.qishuiSignerToken = LyricsOptions.defaultQishuiSignerToken
+                    }
+                }
+            }
+        } header: {
+            Text("汽水音乐")
+        } footer: {
+            Text("汽水搜索需要签名。关闭后将跳过汽水，直接使用 QQ 音乐等后续来源；签名失败时也会直接落到下一源，不再尝试无签名搜索。地址可填完整的 http(s) 地址，令牌留空则不发送令牌。")
+        }
+    }
+
     @ViewBuilder private func hideOnErrorSection() -> some View {
         Section {
             Toggle(
