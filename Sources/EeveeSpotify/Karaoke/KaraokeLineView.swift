@@ -21,14 +21,18 @@ struct KaraokeLineView: View {
     let currentMs: Int
     let isActiveLine: Bool
     /// Lines away from the active line (0 = active; large when there is no
-    /// active line). Inactive lines get dimmer the further they are
-    /// from the current line. (Text blur removed 2026-12-12 at
-    /// Brandy's request — opacity/scale alone mark the active line.)
+    /// active line). Inactive lines get dimmer and blurrier the further
+    /// they are from the current line — the LyricsNow look.
     let distanceFromActive: Int
     let availableWidth: CGFloat
     let alignment: HorizontalAlignment
     /// User lyric-size multiplier from the "..." menu (1 = default).
     var fontScale: Double = 1.0
+    /// User lyric-blur setting from the "..." menu, passed in so slider
+    /// changes re-render live instead of reading UserDefaults here.
+    var blurIntensity: Double = 1.5
+    /// User inactive-line opacity setting (adjacent line value).
+    var inactiveOpacity: Double = 0.5
     /// Chinese translation of this line, shown as a small line under
     /// the active line only (nil / menu toggle off = not shown).
     var translation: String? = nil
@@ -39,8 +43,20 @@ struct KaraokeLineView: View {
 
     private var lineOpacity: Double {
         if isActiveLine { return 1.0 }
-        // ~0.55 adjacent, fading to ~0.40 further away.
-        return max(0.40, 0.55 - Double(max(0, distanceFromActive - 1)) * 0.07)
+        // Adjacent line = the user's setting; each further line keeps
+        // 72% of the previous line's opacity. The old additive grading
+        // (0.55 -> 0.40 floor) was too weak to see (Brandy 2026-12-12).
+        let steps = Double(max(0, distanceFromActive - 1))
+        return max(0.08, min(1.0, inactiveOpacity) * pow(0.72, steps))
+    }
+
+    private var blurRadius: CGFloat {
+        if isActiveLine { return 0 }
+        // Proportional to both the setting and the distance, so the
+        // slider is felt across its whole range. The old formula
+        // min(9, blur + distance * 2) pinned most lines at the cap,
+        // which read as "the slider does nothing".
+        return min(12, CGFloat(max(0, blurIntensity)) * CGFloat(min(max(distanceFromActive, 1), 5)))
     }
 
     /// CJK lines wrap between characters with no inter-character gap
@@ -75,8 +91,10 @@ struct KaraokeLineView: View {
         }
         .frame(width: availableWidth)
         .opacity(lineOpacity)
+        .blur(radius: blurRadius)
         .scaleEffect(isActiveLine ? 1.0 : 0.97, anchor: .center)
         .animation(.easeOut(duration: 0.35), value: isActiveLine)
+        .animation(.easeOut(duration: 0.35), value: distanceFromActive)
         // Mirrors word/row order for RTL lines; the fill gradient is flipped separately below.
         .environment(\.layoutDirection, layout.isRTL ? .rightToLeft : .leftToRight)
     }
@@ -185,8 +203,12 @@ private struct KaraokeSyllableTextView: View {
                         .init(color: .white, location: progress),
                         // Unsung syllables stay readable on the light blurred
                         // background (0.35 was nearly invisible on cream).
-                        .init(color: .white.opacity(0.6), location: progress),
-                        .init(color: .white.opacity(0.6), location: 1),
+                        // Inactive lines are uniform white: lineOpacity
+                        // alone dims them, otherwise already-sung lines
+                        // (progress 1, full white) render brighter than
+                        // upcoming lines (0.6) at the same distance.
+                        .init(color: .white.opacity(isActiveLine ? 0.6 : 1.0), location: progress),
+                        .init(color: .white.opacity(isActiveLine ? 0.6 : 1.0), location: 1),
                     ],
                     startPoint: gradientStart,
                     endPoint: gradientEnd

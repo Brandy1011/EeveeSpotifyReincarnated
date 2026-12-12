@@ -760,6 +760,8 @@ private struct KaraokeScrollingLines: View {
                             availableWidth: max(0, contentWidth - horizontalPadding * 2),
                             alignment: alignment,
                             fontScale: options.fontScale,
+                            blurIntensity: options.blurIntensity,
+                            inactiveOpacity: options.inactiveOpacity,
                             translation: options.showTranslation && index < lyrics.lines.count
                                 ? lyrics.lines[index].translation
                                 : nil

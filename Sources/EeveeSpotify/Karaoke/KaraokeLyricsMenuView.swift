@@ -29,6 +29,20 @@ struct KaraokeLyricsMenuView: View {
                         step: 5
                     )
                     sliderRow(
+                        title: "karaoke_blur_intensity".localized,
+                        valueText: String(format: "%.1f", options.blurIntensity),
+                        value: $options.blurIntensity,
+                        range: 0...4,
+                        step: 0.1
+                    )
+                    sliderRow(
+                        title: "karaoke_inactive_opacity".localized,
+                        valueText: String(format: "%.0f%%", options.inactiveOpacity * 100),
+                        value: $options.inactiveOpacity,
+                        range: 0.1...1.0,
+                        step: 0.05
+                    )
+                    sliderRow(
                         title: "karaoke_glow_intensity".localized,
                         valueText: String(format: "%.1f", options.glowIntensity),
                         value: $options.glowIntensity,

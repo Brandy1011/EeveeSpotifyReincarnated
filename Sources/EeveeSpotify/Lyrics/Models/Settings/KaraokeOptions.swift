@@ -14,10 +14,13 @@ struct KaraokeOptions: Codable, Hashable {
     var textAlignment: KaraokeTextAlignment = .center
     var reversedDirection = false
     var enabled = true
-    /// Removed feature (lyric line text blur, deleted 2026-12-12):
-    /// kept only so settings saved by older builds still decode;
-    /// nothing reads it and no UI exposes it.
+    /// Non-active lyric line text blur strength ("..." menu 歌词模糊）.
+    /// Radius scales with distance from the active line, so every
+    /// slider step is visible on every inactive line.
     var blurIntensity: Double = 1.5
+    /// Opacity of the lines adjacent to the active line ("..." menu
+    /// 非当前行透明度）; further lines fade by a fixed ratio per line.
+    var inactiveOpacity: Double = 0.5
     /// Background cover blur radius in points ("..." menu 背景模糊).
     /// Default 90 = the previously hardcoded KaraokeBackgroundView radius.
     var backgroundBlurRadius: Double = 90
@@ -36,7 +39,7 @@ struct KaraokeOptions: Codable, Hashable {
     /// up earlier. Applied to word and line timing in the custom view.
     var syncOffsetSeconds: Double = 0
 
-    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, backgroundBlurRadius: Double = 90, glowIntensity: Double = 1.0, fontScale: Double = 1.0, simplifyChinese: Bool = true, showTranslation: Bool = true, syncOffsetSeconds: Double = 0) {
+    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, backgroundBlurRadius: Double = 90, glowIntensity: Double = 1.0, fontScale: Double = 1.0, simplifyChinese: Bool = true, showTranslation: Bool = true, syncOffsetSeconds: Double = 0, inactiveOpacity: Double = 0.5) {
         self.textAlignment = textAlignment
         self.reversedDirection = reversedDirection
         self.enabled = enabled
@@ -47,11 +50,12 @@ struct KaraokeOptions: Codable, Hashable {
         self.simplifyChinese = simplifyChinese
         self.showTranslation = showTranslation
         self.syncOffsetSeconds = syncOffsetSeconds
+        self.inactiveOpacity = inactiveOpacity
     }
 
     private enum CodingKeys: String, CodingKey {
         case textAlignment, reversedDirection, enabled, blurIntensity, backgroundBlurRadius, glowIntensity
-        case fontScale, simplifyChinese, showTranslation, syncOffsetSeconds
+        case fontScale, simplifyChinese, showTranslation, syncOffsetSeconds, inactiveOpacity
     }
 
     // Settings saved before these fields existed must keep decoding.
@@ -67,5 +71,6 @@ struct KaraokeOptions: Codable, Hashable {
         simplifyChinese = try container.decodeIfPresent(Bool.self, forKey: .simplifyChinese) ?? true
         showTranslation = try container.decodeIfPresent(Bool.self, forKey: .showTranslation) ?? true
         syncOffsetSeconds = try container.decodeIfPresent(Double.self, forKey: .syncOffsetSeconds) ?? 0
+        inactiveOpacity = try container.decodeIfPresent(Double.self, forKey: .inactiveOpacity) ?? 0.5
     }
 }
