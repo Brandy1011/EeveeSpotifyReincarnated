@@ -826,6 +826,10 @@ private struct KaraokeScrollingLines: View {
     /// user taps that line.
     let onTapLine: (Int) -> Void
 
+    /// Line briefly highlighted after a tap-to-seek, so the tap has
+    /// visible feedback before playback/scroll catch up.
+    @State private var tappedLineIndex: Int? = nil
+
     private let horizontalPadding: CGFloat = 20
 
     var body: some View {
@@ -867,10 +871,20 @@ private struct KaraokeScrollingLines: View {
                         )
                         .id(index)
                         .padding(.horizontal, horizontalPadding)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(Color.white.opacity(tappedLineIndex == index ? 0.16 : 0))
+                        )
+                        .contentShape(Rectangle())
                         .scaleEffect(x: 1, y: flip)
                         .onTapGesture {
                             guard index < lyrics.lines.count else { return }
-                            onTapLine(lyrics.lines[index].startMs)
+                            tappedLineIndex = index
+                            onTapLine(max(0, lyrics.lines[index].startMs))
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                                if tappedLineIndex == index { tappedLineIndex = nil }
+                            }
                         }
                     }
 
