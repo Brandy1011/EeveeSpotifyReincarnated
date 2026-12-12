@@ -52,7 +52,6 @@ struct KaraokeBackgroundView: View {
                 LinearGradient(colors: verticalEdgeColors, startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea()
             }
-                .ignoresSafeArea()
             // The cover itself, full-screen and heavily blurred — light and
             // soft. No dark overlay: the old 0.45 black overlay is what made
             // #35's background a muddy brown. The lyrics area adds its own
