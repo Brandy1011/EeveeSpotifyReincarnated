@@ -174,8 +174,13 @@ func activateKaraokeHooks() {
         KaraokePlayerSweepGroup().activate()
         writeDebugLog("[Karaoke] player sweep hook activated")
     } else {
-        writeDebugLog("[Karaoke] player sweep skipped: CanvasNowPlayingLyricsView missing")
+        writeDebugLog("[Karaoke] player sweep: CanvasNowPlayingLyricsView missing, discovery scan only")
     }
+    // The single-line preview also exists in the plain cover layout
+    // (no Canvas video) under a different view class that the hook
+    // above never registers, so the sweep timer + hierarchy
+    // discovery run unconditionally from activation.
+    KaraokePlayerSweep.shared.start()
 }
 
 // MARK: - Native player lyrics source replacement + karaoke sweep
@@ -228,6 +233,10 @@ final class KaraokePlayerSweep {
     private var timer: Timer?
     private var didLogApply = false
     private var didLogLabels = false
+    private var didLogRegister = false
+    private var lastGuardState = ""
+    private var lastDiscovery: CFTimeInterval = 0
+    private var didLogDiscovery = false
 
     // One claimed preview label: what Spotify had there before we
     // replaced it (restored when our chain has no hit or replacement
@@ -258,20 +267,68 @@ final class KaraokePlayerSweep {
         init(_ view: UIView) { self.view = view }
     }
 
+    func start() {
+        DispatchQueue.main.async {
+            guard self.timer == nil else { return }
+            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+                self?.tick()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+            writeDebugLog("[Karaoke] player sweep timer started (nativeLineKaraoke=\(UserDefaults.karaokeOptions.nativeLineKaraoke))")
+        }
+    }
+
     func register(_ view: UIView) {
         DispatchQueue.main.async {
             self.views.removeAll { $0.view == nil }
             if !self.views.contains(where: { $0.view === view }) {
                 self.views.append(WeakView(view))
-            }
-            if self.timer == nil {
-                let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-                    self?.tick()
+                if !self.didLogRegister {
+                    self.didLogRegister = true
+                    writeDebugLog("[Karaoke] player sweep registered view \(type(of: view)) frame \(view.frame)")
                 }
-                RunLoop.main.add(timer, forMode: .common)
-                self.timer = timer
+            }
+            self.start()
+        }
+    }
+
+    // Plain cover layout (no Canvas): the single-line preview lives
+    // in some other Lyrics-named container the Canvas hook never
+    // sees. Scan the key window once a second for visible
+    // Lyrics-class containers holding a label, excluding our own
+    // karaoke/overlay views, and register them like Canvas views.
+    private func discoverViews() {
+        let now = CACurrentMediaTime()
+        guard now - lastDiscovery >= 1 else { return }
+        lastDiscovery = now
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).flatMap(\.windows)
+            .first(where: \.isKeyWindow) else { return }
+        var found: [UIView] = []
+        func walk(_ view: UIView) {
+            let name = String(describing: type(of: view))
+            if name.contains("Karaoke") || name.contains("Hosting") { return }
+            if name.contains("Lyrics"), !view.isHidden, view.alpha > 0.01,
+               view.bounds.width > 100, (1...3).contains(labels(in: view).count) {
+                found.append(view)
+            }
+            for subview in view.subviews { walk(subview) }
+        }
+        walk(window)
+        // Keep only innermost containers so a Lyrics page wrapping
+        // the preview does not claim unrelated labels.
+        let innermost = found.filter { candidate in
+            !found.contains { other in
+                other !== candidate && other.isDescendant(of: candidate)
             }
         }
+        if !didLogDiscovery, !innermost.isEmpty {
+            didLogDiscovery = true
+            let names = innermost.map { "\(type(of: $0)) \($0.frame)" }.joined(separator: ", ")
+            writeDebugLog("[Karaoke] player sweep discovery: \(innermost.count) lyrics containers: \(names)")
+        }
+        for view in innermost { register(view) }
     }
 
     private func labels(in view: UIView) -> [UILabel] {
@@ -370,13 +427,19 @@ final class KaraokePlayerSweep {
     private func tick() {
         views.removeAll { $0.view == nil }
         claims = claims.filter { $0.value.label != nil }
-        guard !views.isEmpty else { return }
+        discoverViews()
 
         // 禁用歌词替换: native source stays Spotify's.
-        guard UserDefaults.lyricsSource.isReplacingLyrics,
-              let trackId = KaraokePlaybackTracker.shared.currentTrackId(),
-              let lyrics = KaraokeLyricsStore.shared.lyrics(forTrackId: trackId),
-              !lyrics.lines.isEmpty else {
+        let replacing = UserDefaults.lyricsSource.isReplacingLyrics
+        let trackId = KaraokePlaybackTracker.shared.currentTrackId()
+        let lyrics = trackId.flatMap { KaraokeLyricsStore.shared.lyrics(forTrackId: $0) }
+        let guardState = "views=\(views.count) replacing=\(replacing) track=\(trackId ?? "nil") lyrics=\(lyrics?.lines.count ?? -1) nativeLine=\(UserDefaults.karaokeOptions.nativeLineKaraoke)"
+        if guardState != lastGuardState {
+            lastGuardState = guardState
+            writeDebugLog("[Karaoke] player sweep state: \(guardState)")
+        }
+        guard replacing, let trackId = trackId,
+              let lyrics = lyrics, !lyrics.lines.isEmpty else {
             restoreAll()
             return
         }
