@@ -3,6 +3,14 @@ import Orion
 import UIKit
 
 struct PlayerGesturesGroup: HookGroup {}
+/// Capture-only group for the playback controller, activated
+/// unconditionally: karaoke tap-to-seek (and pause) need
+/// PlayerGestures.playback even when the double-tap gesture feature
+/// is off (its default). Gating capture behind doubleTap != .off
+/// left playback nil for default installs, so lyric tap-to-seek
+/// silently no-opped while pause still worked via the button
+/// fallback (Brandy 2026-12-12: 自定义歌词视图里没有点击跳转).
+struct PlayerPlaybackCaptureGroup: HookGroup {}
 struct PlayerTiltSuppressGroup: HookGroup {}
 
 @objc private protocol NowPlayingPlayback {
@@ -127,12 +135,13 @@ final class PlayerGestures: NSObject, UIGestureRecognizerDelegate {
 }
 
 class PlayerPlaybackControllerHook: ClassHook<NSObject> {
-    typealias Group = PlayerGesturesGroup
+    typealias Group = PlayerPlaybackCaptureGroup
     static let targetName = "SPTNowPlayingPlaybackControllerImplementation"
 
     func initWithPlayer(_ player: AnyObject?, testManager: AnyObject?, inStreamClient: AnyObject?) -> Target {
         let controller = orig.initWithPlayer(player, testManager: testManager, inStreamClient: inStreamClient)
         PlayerGestures.playback = controller
+        eeveeLog("[EeveeSpotify][Gestures] Playback controller captured for karaoke seek/pause")
         return controller
     }
 }
@@ -160,20 +169,29 @@ class PlayerTiltSuppressHook: ClassHook<UIView> {
 
 func activatePlayerGestures() {
     let options = PlayerGestures.options
-    guard options.doubleTap != .off else { return }
     let start = CFAbsoluteTimeGetCurrent()
-    let required = [PlayerPlaybackControllerHook.targetName, PlayerCoverGestureHook.targetName]
-    let missing = required.filter { NSClassFromString($0) == nil }
-    guard missing.isEmpty else {
-        eeveeLog("[EeveeSpotify][Gestures] Skipped: missing %@", missing.joined(separator: ", "))
+    // Playback-controller capture is unconditional (karaoke
+    // tap-to-seek needs it); only the cover double-tap gesture and
+    // tilt suppression stay behind the doubleTap setting.
+    let playback: AnyClass? = NSClassFromString(PlayerPlaybackControllerHook.targetName)
+    guard playback != nil else {
+        eeveeLog("[EeveeSpotify][Gestures] Skipped: missing %@", PlayerPlaybackControllerHook.targetName)
         return
     }
-    let playback: AnyClass? = NSClassFromString(PlayerPlaybackControllerHook.targetName)
     let selectors = ["initWithPlayer:testManager:inStreamClient:", "seekForwardBySeconds:", "seekBackwardBySeconds:",
                      "skipToNextWhileDragging:", "skipToPreviousWhileDragging:", "setPaused:", "isPaused", "seekingAllowed"]
     let absent = selectors.filter { class_getInstanceMethod(playback, NSSelectorFromString($0)) == nil }
     guard absent.isEmpty else {
         eeveeLog("[EeveeSpotify][Gestures] Skipped: controller lacks %@", absent.joined(separator: ", "))
+        return
+    }
+    PlayerPlaybackCaptureGroup().activate()
+    guard options.doubleTap != .off else {
+        eeveeLog("[EeveeSpotify][Gestures] Playback capture active (double-tap off) (%.2f ms)", (CFAbsoluteTimeGetCurrent() - start) * 1000)
+        return
+    }
+    guard NSClassFromString(PlayerCoverGestureHook.targetName) != nil else {
+        eeveeLog("[EeveeSpotify][Gestures] Cover gesture skipped: missing %@", PlayerCoverGestureHook.targetName)
         return
     }
     PlayerGesturesGroup().activate()

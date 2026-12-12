@@ -230,7 +230,7 @@ struct KaraokeLyricsView: View {
             lyricsScroll(lyrics: lyrics, layouts: layouts, width: screenWidth)
                 .frame(width: screenWidth)
                 .padding(.bottom, safeInsets.bottom)
-                .overlay(alignment: .bottom) { sourceBadge(lyrics: lyrics) }
+                .overlay(alignment: .bottom) { sourceBadge(lyrics: lyrics).allowsHitTesting(false) }
         }
         .frame(width: screenWidth, height: screenHeight, alignment: .topLeading)
     }
@@ -289,6 +289,7 @@ struct KaraokeLyricsView: View {
                     .overlay(alignment: .bottom) {
                         sourceBadge(lyrics: lyrics)
                             .padding(.bottom, safeInsets.bottom)
+                            .allowsHitTesting(false)
                     }
             }
             .padding(.trailing, safeInsets.right)
@@ -878,14 +879,22 @@ private struct KaraokeScrollingLines: View {
                         )
                         .contentShape(Rectangle())
                         .scaleEffect(x: 1, y: flip)
-                        .onTapGesture {
+                        // simultaneousGesture, not onTapGesture: inside
+                        // the ScrollView a plain tap gesture competes
+                        // with the scroll pan and can be swallowed /
+                        // delayed until it reads as "no tap-to-seek"
+                        // (Brandy 2026-12-12). TapGesture still fails
+                        // on drag movement, so scrolling is unaffected.
+                        .simultaneousGesture(TapGesture().onEnded {
                             guard index < lyrics.lines.count else { return }
+                            let startMs = max(0, lyrics.lines[index].startMs)
+                            writeDebugLog("[Karaoke] lyric line tapped index=\(index) startMs=\(startMs)")
                             tappedLineIndex = index
-                            onTapLine(max(0, lyrics.lines[index].startMs))
+                            onTapLine(startMs)
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                                 if tappedLineIndex == index { tappedLineIndex = nil }
                             }
-                        }
+                        })
                     }
 
                     KaraokeCreditsFooterView(lyrics: lyrics)
