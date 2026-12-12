@@ -8,6 +8,10 @@ final class KaraokeLyricsViewModel: ObservableObject {
     @Published private(set) var trackId: String?
     @Published private(set) var lyrics: KaraokeLyricsDto?
     @Published private(set) var layouts: [KaraokeLineLayout] = []
+    /// True while the playing track's lyrics are being fetched after a
+    /// track change — the view shows a loading state instead of the
+    /// previous song's lyrics (or a blank background).
+    @Published private(set) var isLoading = false
 
     private let onNoLyrics: () -> Void
     /// The lyrics as fetched (original script). The display copy is
@@ -15,6 +19,7 @@ final class KaraokeLyricsViewModel: ObservableObject {
     /// re-derive without refetching.
     private var originalLyrics: KaraokeLyricsDto?
     private var observer: NSObjectProtocol?
+    private var pollTimer: Timer?
     private var retryWork: DispatchWorkItem?
     private var attempts = 0
     /// Store serial of the lyrics currently applied. A newer serial for
@@ -24,7 +29,7 @@ final class KaraokeLyricsViewModel: ObservableObject {
     /// while the song kept playing.
     private var appliedSerial = 0
 
-    private let maxAttempts = 4
+    private let maxAttempts = 12
     private let retryInterval: TimeInterval = 2.0
 
     init(trackId: String?, lyrics: KaraokeLyricsDto, onNoLyrics: @escaping () -> Void) {
@@ -37,9 +42,20 @@ final class KaraokeLyricsViewModel: ObservableObject {
         observer = NotificationCenter.default.addObserver(
             forName: .eeveeKaraokeLyricsChanged, object: nil, queue: .main
         ) { [weak self] _ in self?.sync() }
+        // Poll as a safety net: sync() used to run ONLY on the store
+        // notification, so a single missed notify (track change while
+        // the full-screen view is up, observer callback coalesced,
+        // store entry settled away) left the view stuck on the
+        // previous song forever (Brandy: 自定义歌词视图不会自动进入
+        // 下一首歌). A 1s poll re-checks the playing track directly;
+        // sync() is cheap when nothing changed.
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.sync()
+        }
     }
 
     deinit {
+        pollTimer?.invalidate()
         retryWork?.cancel()
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
@@ -73,6 +89,7 @@ final class KaraokeLyricsViewModel: ObservableObject {
         let stored = KaraokeLyricsStore.shared.lyrics(forTrackId: playing)
         let serial = KaraokeLyricsStore.shared.writtenSerial(forTrackId: playing)
         if playing != trackId {
+            writeDebugLog("[Karaoke] custom view track change \(trackId ?? "nil") -> \(playing) (stored lyrics: \(stored?.lines.count ?? 0) lines, serial \(serial))")
             retryWork?.cancel()
             retryWork = nil
             attempts = 0
@@ -89,6 +106,7 @@ final class KaraokeLyricsViewModel: ObservableObject {
             apply(stored)
         }
 
+        isLoading = lyrics == nil
         if lyrics == nil {
             fetchMissingLyrics()
         } else {

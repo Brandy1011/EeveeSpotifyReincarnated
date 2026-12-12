@@ -132,6 +132,34 @@ struct KaraokeLyricsView: View {
                     portraitContent(lyrics: lyrics, layouts: model.layouts)
                         .id(model.trackId)
                 }
+            } else if model.isLoading {
+                // Track changed, new lyrics still fetching: show a
+                // loading state (with the new song's header, refreshed
+                // every second) instead of the previous song's lyrics
+                // or a bare background.
+                VStack(spacing: 16) {
+                    Spacer()
+                    if let headerTitle {
+                        Text(headerTitle)
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                    }
+                    if let headerArtist {
+                        Text(headerArtist)
+                            .font(.system(size: 16))
+                            .foregroundColor(.white.opacity(0.7))
+                            .multilineTextAlignment(.center)
+                    }
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                    Text("karaoke_loading_lyrics".localized)
+                        .font(.system(size: 15))
+                        .foregroundColor(.white.opacity(0.7))
+                    Spacer()
+                }
+                .frame(width: screenWidth, height: screenHeight)
+                .padding(.horizontal, 32)
             }
         }
         // Full-bleed: layout uses the true screen size and pads content

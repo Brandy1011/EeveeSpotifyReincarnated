@@ -529,5 +529,6 @@ karaoke_sync_reset = "重置";
 karaoke_sync_offset_footer = "正數讓歌詞提前點亮，負數延後。逐字與整行都生效。";
 karaoke_manual_match = "手動配對歌詞";
 karaoke_manual_match_footer = "歌詞不對時在這裡搜尋並選擇正確的，下次播放直接使用。";
+karaoke_loading_lyrics = "歌詞載入中…";
 karaoke_menu_title = "歌詞設定";
 karaoke_menu_done = "完成";

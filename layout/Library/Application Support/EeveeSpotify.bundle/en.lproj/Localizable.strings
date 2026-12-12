@@ -1182,5 +1182,6 @@ karaoke_sync_reset = "Reset";
 karaoke_sync_offset_footer = "Positive values light lyrics up earlier, negative later. Applies to word and line timing.";
 karaoke_manual_match = "Manual lyrics match";
 karaoke_manual_match_footer = "Wrong lyrics? Search and pick the correct match here; it is used directly next time.";
+karaoke_loading_lyrics = "Loading lyrics…";
 karaoke_menu_title = "Lyrics settings";
 karaoke_menu_done = "Done";

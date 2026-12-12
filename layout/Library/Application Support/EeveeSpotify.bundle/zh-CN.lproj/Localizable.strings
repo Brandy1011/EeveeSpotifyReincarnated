@@ -526,5 +526,6 @@ karaoke_sync_reset = "重置";
 karaoke_sync_offset_footer = "正数让歌词提前点亮，负数延后。逐字与整行都生效。";
 karaoke_manual_match = "手动匹配歌词";
 karaoke_manual_match_footer = "歌词不对时在这里搜索并选择正确的，下次播放直接使用。";
+karaoke_loading_lyrics = "歌词加载中…";
 karaoke_menu_title = "歌词设置";
 karaoke_menu_done = "完成";
