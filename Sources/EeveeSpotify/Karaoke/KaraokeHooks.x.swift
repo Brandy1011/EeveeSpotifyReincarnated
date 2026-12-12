@@ -237,6 +237,37 @@ final class KaraokePlayerSweep {
     private var lastDiscovery: CFTimeInterval = 0
     private var lastDiscoveryLog = ""
     private var lastClaimModeLog = ""
+    // Fill-mode latch (Brandy 2026-12-12: 原生单行时而逐字时而逐行).
+    // The overlay used to be gated per LINE (syllables > 1), so a
+    // word-timed song tore the overlay down and repainted flat
+    // white on every one-syllable line (short exclamation, ♪, a
+    // line the source merged whole), then remounted on the next —
+    // alternating 逐字 / 整行白 within one song. The mode is now
+    // decided per TRACK: once a track shows real word timing the
+    // overlay stays for the whole track (one-syllable lines render
+    // through it too, filling as one unit); a line-only track
+    // stays line-only. A republished DTO may upgrade line ->
+    // overlay mid-track, never downgrade.
+    private var overlayLatchedTrackId: String?
+    // Transient overlay mount failure (label width collapses or
+    // superview vanishes for a tick during pager layout/reuse)
+    // must not tear a mounted overlay down to the stepwise sweep
+    // and remount next tick. Keep the mounted overlay through a
+    // short grace window; only a sustained failure falls back.
+    private var overlayFailSince: [ObjectIdentifier: CFTimeInterval] = [:]
+    // Lyrics-gap grace: a same-track re-fetch can settle-remove
+    // the DTO for a moment before republishing; restoring the
+    // native line and remounting around that gap flickers.
+    private var lastLyricsPresentAt: CFTimeInterval = 0
+    private var lastLyricsTrackId: String?
+    // Claim-switch hysteresis: the discovered pager cells are
+    // re-ranked by label text every 0.1s tick, and Spotify
+    // rewriting cell texts during a page scroll could flip the
+    // chosen cell back and forth, restoring/remounting the
+    // overlay each flip. A switch away from the claimed cell
+    // must win for several consecutive ticks first.
+    private var pendingClaimSwitchKey: ObjectIdentifier?
+    private var pendingClaimSwitchTicks = 0
 
     // One claimed preview label: what Spotify had there before we
     // replaced it (restored when our chain has no hit or replacement
@@ -272,6 +303,11 @@ final class KaraokePlayerSweep {
         // Discovery penalty score (lower = more preview-like);
         // tick claims the best-scoring discovered container.
         var score: Int
+        // Last discovery scan that accepted this container; a
+        // claimed container gets a grace window after its last
+        // acceptance instead of being dropped (and its overlay
+        // unmounted) on one transient score/cluster change.
+        var lastAcceptedAt: CFTimeInterval = 0
         init(_ view: UIView, discovered: Bool, score: Int = 0) {
             self.view = view
             self.discovered = discovered
@@ -296,8 +332,11 @@ final class KaraokePlayerSweep {
             self.views.removeAll { $0.view == nil }
             if let existing = self.views.first(where: { $0.view === view }) {
                 existing.score = score
+                if discovered { existing.lastAcceptedAt = CACurrentMediaTime() }
             } else {
-                self.views.append(WeakView(view, discovered: discovered, score: score))
+                let entry = WeakView(view, discovered: discovered, score: score)
+                if discovered { entry.lastAcceptedAt = CACurrentMediaTime() }
+                self.views.append(entry)
                 let windowFrame = view.convert(view.bounds, to: nil)
                 writeDebugLog("[Karaoke] player sweep registered \(discovered ? "discovered" : "canvas") view \(type(of: view)) windowFrame \(windowFrame) labels \(self.labels(in: view).count)")
             }
@@ -571,10 +610,30 @@ final class KaraokePlayerSweep {
     // turned out to be card lines) are dropped and any label
     // claimed inside them is handed back untouched.
     private func syncDiscovered(_ accepted: [(view: UIView, score: Int)]) {
+        let now = CACurrentMediaTime()
         let stale = views.filter { entry in
-            entry.discovered && !(entry.view.map { view in
-                accepted.contains { $0.view === view }
-            } ?? false)
+            guard entry.discovered else { return false }
+            if let view = entry.view,
+               accepted.contains(where: { $0.view === view }) {
+                return false
+            }
+            // Grace for the container holding the live claim: one
+            // scan rejecting it (score drift as the pager scrolls,
+            // cluster regrouping with card rows) used to restore
+            // the native line and unmount the overlay, then the
+            // next scan remounted — visible 逐字/逐行 flicker.
+            // Keep it while it is still in a window and was
+            // accepted within the last 3s; tick() still only
+            // claims it while visible, and the untouched-claim
+            // sweep hands it back once truly gone.
+            if let view = entry.view, view.window != nil,
+               now - entry.lastAcceptedAt < 3,
+               claims.values.contains(where: { claim in
+                   claim.label.map { $0.isDescendant(of: view) } ?? false
+               }) {
+                return false
+            }
+            return true
         }
         if !stale.isEmpty {
             let staleViews = stale.compactMap(\.view)
@@ -584,7 +643,7 @@ final class KaraokePlayerSweep {
             for (key, claim) in Array(claims) {
                 if let label = claim.label,
                    staleViews.contains(where: { label.isDescendant(of: $0) }) {
-                    restore(claim)
+                    restore(claim, reason: "discovery-dropped")
                     claims.removeValue(forKey: key)
                 }
             }
@@ -608,12 +667,15 @@ final class KaraokePlayerSweep {
     // Hand every claimed label back to Spotify, but only if it still
     // shows our text — if Spotify already wrote something newer,
     // that newer text wins and is left alone.
-    private func restoreAll() {
-        for claim in claims.values { restore(claim) }
+    private func restoreAll(reason: String) {
+        for claim in claims.values { restore(claim, reason: reason) }
         claims.removeAll()
     }
 
-    private func restore(_ claim: Claim) {
+    private func restore(_ claim: Claim, reason: String) {
+        if claim.overlayController != nil {
+            writeDebugLog("[Karaoke] native line overlay unmounted reason=\(reason) track=\(claim.trackId)")
+        }
         // Overlay teardown and alpha restore are unconditional:
         // in overlay mode the label still holds Spotify's own
         // text, so the text-match guard below would skip it and
@@ -673,7 +735,7 @@ final class KaraokePlayerSweep {
             controller.view.backgroundColor = .clear
             controller.view.isUserInteractionEnabled = false
             claims[key]?.overlayController = controller
-            writeDebugLog("[Karaoke] native line karaoke overlay mounted (label frame \(label.frame), font \(fontSize)pt)")
+            writeDebugLog("[Karaoke] native line karaoke overlay mounted (label frame \(label.frame), font \(fontSize)pt, syllables=\(line.syllables.count))")
         }
         if controller.view.superview !== superview {
             superview.addSubview(controller.view)
@@ -704,7 +766,8 @@ final class KaraokePlayerSweep {
         let entry = "\(mode)|\(trackId)|\(line.startMs)"
         guard entry != lastClaimModeLog else { return }
         lastClaimModeLog = entry
-        writeDebugLog("[Karaoke] native line claim mode=\(mode) syllables=\(line.syllables.count) provider=\(lyrics.providerName ?? "?")")
+        let wordLines = lyrics.lines.filter { $0.syllables.count > 1 }.count
+        writeDebugLog("[Karaoke] native line claim mode=\(mode) syllables=\(line.syllables.count) wordLines=\(wordLines)/\(lyrics.lines.count) latched=\(overlayLatchedTrackId == trackId) provider=\(lyrics.providerName ?? "?")")
     }
 
     private func tick() {
@@ -721,13 +784,38 @@ final class KaraokePlayerSweep {
             lastGuardState = guardState
             writeDebugLog("[Karaoke] player sweep state: \(guardState)")
         }
+        if replacing, let trackId = trackId,
+           let lyrics = lyrics, !lyrics.lines.isEmpty {
+            lastLyricsPresentAt = CACurrentMediaTime()
+            lastLyricsTrackId = trackId
+        }
         guard replacing, let trackId = trackId,
               let lyrics = lyrics, !lyrics.lines.isEmpty else {
-            restoreAll()
+            // Same-track lyrics gap (re-fetch settle-remove before
+            // republish): keep the mounted overlay for up to 2s
+            // instead of restoring the native plain line and
+            // remounting around the gap. Track change, replacement
+            // switched off, or a longer gap restores immediately.
+            if replacing, let trackId = trackId,
+               lastLyricsTrackId == trackId,
+               CACurrentMediaTime() - lastLyricsPresentAt < 2,
+               claims.values.contains(where: {
+                   $0.trackId == trackId && $0.overlayController != nil
+               }) {
+                return
+            }
+            restoreAll(reason: !replacing ? "replacement-off"
+                : trackId == nil ? "no-track" : "no-lyrics")
             return
         }
 
+        // Line selection must use the same clock as the overlay
+        // fill (position + sync offset): selecting on the raw
+        // position while the fill ran offset left the outgoing
+        // line fully sung flat-white for the offset duration at
+        // every line boundary (or swapped early unsung).
         let positionMs = KaraokePlaybackTracker.shared.currentPositionMs()
+            + Int(UserDefaults.karaokeOptions.syncOffsetSeconds * 1000)
         // Before the first line starts, show that first line unsung,
         // like the native preview does during an intro.
         guard let line = lyrics.lines.last(where: { positionMs >= $0.startMs })
@@ -750,7 +838,7 @@ final class KaraokePlayerSweep {
         }
         let targetText = plain.trimmingCharacters(in: .whitespaces)
         guard !targetText.isEmpty else {
-            restoreAll()
+            restoreAll(reason: "empty-line")
             return
         }
         // Only real word timing sweeps: a line-synced DTO has one
@@ -796,8 +884,45 @@ final class KaraokePlayerSweep {
                 < (textMatchRank($1), $1.score,
                    $1.view?.convert($1.view?.bounds ?? .zero, to: nil).minY ?? 0)
         }
+        // Claim stickiness: if the best cell is not the one
+        // holding the live claim, it must keep winning for 3
+        // consecutive ticks (0.3s) before the claim moves.
+        // Legit pager advances satisfy that quickly; a one-tick
+        // text-rank flip during Spotify's cell rewrite does not,
+        // so the overlay no longer unmounts/remounts on flips.
+        // No live claim, or the claimed cell no longer visible,
+        // switches immediately.
+        var chosenDiscovered = discoveredViews.first
+        if canvasViews.isEmpty, let best = discoveredViews.first,
+           let bestView = best.view,
+           let claimedEntry = discoveredViews.first(where: { entry in
+               entry.view.map { view in
+                   claims.values.contains { claim in
+                       claim.label.map { $0.isDescendant(of: view) } ?? false
+                   }
+               } ?? false
+           }),
+           claimedEntry.view !== bestView {
+            let bestKey = ObjectIdentifier(bestView)
+            if pendingClaimSwitchKey == bestKey {
+                pendingClaimSwitchTicks += 1
+            } else {
+                pendingClaimSwitchKey = bestKey
+                pendingClaimSwitchTicks = 1
+            }
+            if pendingClaimSwitchTicks < 3 {
+                chosenDiscovered = claimedEntry
+            } else {
+                writeDebugLog("[Karaoke] native line claim switch confirmed after \(pendingClaimSwitchTicks) ticks")
+                pendingClaimSwitchKey = nil
+                pendingClaimSwitchTicks = 0
+            }
+        } else {
+            pendingClaimSwitchKey = nil
+            pendingClaimSwitchTicks = 0
+        }
         let activeViews = canvasViews.isEmpty
-            ? Array(discoveredViews.prefix(1)) : canvasViews
+            ? [chosenDiscovered].compactMap { $0 } : canvasViews
         var touchedClaims: Set<ObjectIdentifier> = []
 
         for weakView in activeViews {
@@ -852,27 +977,54 @@ final class KaraokePlayerSweep {
 
             // Word-by-word overlay (default on): smooth fill + glow
             // via KaraokeLineView over the alpha-hidden native
-            // label. Only with real syllable timing; line-only
-            // lyrics keep the plain attributed replacement below.
-            // Toggle off or overlay unmountable falls through to
-            // the previous stepwise sweep.
-            if UserDefaults.karaokeOptions.nativeLineKaraoke,
-               line.syllables.count > 1,
-               applyOverlay(label: label, key: key, line: line,
-                            lyrics: lyrics, targetText: targetText) {
-                logClaimMode("overlay", trackId: trackId, line: line, lyrics: lyrics)
-                continue
+            // label. The fill mode is latched per track, not per
+            // line (see overlayLatchedTrackId): a word-timed DTO
+            // keeps the overlay through its one-syllable lines
+            // instead of alternating 逐字 / 整行白; only a DTO
+            // with no word timing anywhere renders line-only.
+            let wordLineCount = lyrics.lines.filter { $0.syllables.count > 1 }.count
+            let dtoWordTimed = wordLineCount > 0
+                && wordLineCount * 4 >= lyrics.lines.count
+            if dtoWordTimed, overlayLatchedTrackId != trackId {
+                overlayLatchedTrackId = trackId
+                writeDebugLog("[Karaoke] native line fill mode latched=overlay track=\(trackId) wordLines=\(wordLineCount)/\(lyrics.lines.count)")
+            }
+            let wantOverlay = UserDefaults.karaokeOptions.nativeLineKaraoke
+                && (dtoWordTimed || overlayLatchedTrackId == trackId)
+            if wantOverlay {
+                if applyOverlay(label: label, key: key, line: line,
+                                lyrics: lyrics, targetText: targetText) {
+                    overlayFailSince[key] = nil
+                    logClaimMode("overlay", trackId: trackId, line: line, lyrics: lyrics)
+                    continue
+                }
+                // Mount failed this tick. With an overlay already
+                // mounted, ride out a transient layout/reuse
+                // failure instead of tearing down to stepwise
+                // white and remounting next tick.
+                if claims[key]?.overlayController != nil {
+                    let since = overlayFailSince[key] ?? CACurrentMediaTime()
+                    overlayFailSince[key] = since
+                    if CACurrentMediaTime() - since < 1.5 {
+                        logClaimMode("overlay-hold", trackId: trackId, line: line, lyrics: lyrics)
+                        continue
+                    }
+                    writeDebugLog("[Karaoke] native line overlay mount failing >1.5s, falling back to stepwise")
+                }
             }
             // Flat-white single line with no fill means one of:
-            // line-only DTO (syllables=1, plain by design),
-            // overlay unmountable, or the preview was never
-            // claimed (no claim-mode log at all). Say which.
-            logClaimMode(line.syllables.count > 1 ? "stepwise" : "line-only",
+            // line-only DTO (no word timing, plain by design),
+            // toggle off, overlay unmountable, or the preview was
+            // never claimed (no claim-mode log at all). Say which.
+            logClaimMode(!UserDefaults.karaokeOptions.nativeLineKaraoke ? "toggle-off"
+                            : wantOverlay ? "stepwise" : "line-only",
                          trackId: trackId, line: line, lyrics: lyrics)
             if claims[key]?.overlayController != nil {
+                writeDebugLog("[Karaoke] native line overlay unmounted reason=\(!UserDefaults.karaokeOptions.nativeLineKaraoke ? "toggle-off" : wantOverlay ? "mount-failed" : "line-only") track=\(trackId)")
                 claims[key]?.overlayController?.view.removeFromSuperview()
                 claims[key]?.overlayController = nil
                 claims[key]?.overlayKey = ""
+                overlayFailSince[key] = nil
                 label.alpha = claims[key]?.originalAlpha ?? 1
                 claims[key]?.appliedText = ""
                 claims[key]?.appliedSungCount = -1
@@ -919,8 +1071,9 @@ final class KaraokePlayerSweep {
         // back — overlay removed, alpha and original text
         // restored — instead of leaving our line painted on it.
         for (key, claim) in Array(claims) where !touchedClaims.contains(key) {
-            restore(claim)
+            restore(claim, reason: "claim-moved")
             claims.removeValue(forKey: key)
+            overlayFailSince[key] = nil
         }
     }
 }
