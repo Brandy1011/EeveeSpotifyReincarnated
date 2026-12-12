@@ -1,6 +1,7 @@
 import Foundation
 import Orion
 import UIKit
+import SwiftUI
 import ObjectiveC.runtime
 
 private var karaokeObserverRegistered = false
