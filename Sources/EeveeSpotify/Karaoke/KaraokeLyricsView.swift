@@ -416,7 +416,13 @@ struct KaraokeLyricsView: View {
     /// right edge so the column blends out of the cover, then holds.
     /// The old shared vertical scrim darkened the column top-to-bottom
     /// and left the cover/column seam hard (Brandy: 横屏歌词左边过渡不自然).
-    private var landscapeLyricsScrim: LinearGradient {
+    /// A vertical top fade is masked over it as well (Brandy:
+    /// 横屏右侧上边羽化加大一点): the scrim eases in over the top 18%
+    /// of the column instead of meeting the top edge at full strength.
+    /// The mask floor stays at 45% so the title row above the lyrics
+    /// keeps most of its backing — the feather softens the scrim's top
+    /// edge, it does not strip the header's readability layer.
+    private var landscapeLyricsScrim: some View {
         LinearGradient(
             stops: [
                 .init(color: Color.black.opacity(0.0), location: 0),
@@ -425,6 +431,17 @@ struct KaraokeLyricsView: View {
                 .init(color: Color.black.opacity(0.20), location: 1),
             ],
             startPoint: .leading, endPoint: .trailing
+        )
+        .mask(
+            LinearGradient(
+                stops: [
+                    .init(color: .black.opacity(0.45), location: 0),
+                    .init(color: .black.opacity(0.75), location: 0.10),
+                    .init(color: .black, location: 0.18),
+                    .init(color: .black, location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
         )
     }
 
@@ -443,7 +460,7 @@ struct KaraokeLyricsView: View {
     }
 
     /// Landscape lyrics edge mask: lines fade in from the left (cover
-    /// side) only. No top/bottom fade — that is portrait-only rendering.
+    /// side). No bottom fade — that is portrait-only rendering.
     private var landscapeLyricsEdgeMask: LinearGradient {
         LinearGradient(
             stops: [
@@ -452,6 +469,26 @@ struct KaraokeLyricsView: View {
                 .init(color: .black, location: 1),
             ],
             startPoint: .leading, endPoint: .trailing
+        )
+    }
+
+    /// Landscape lyrics TOP mask (Brandy: 横屏右侧上边羽化加大一点):
+    /// lines scrolling up under the title row fade out over the top
+    /// 16% of the scroll area with a multi-stop ease, instead of
+    /// being cut by the scroll area's hard top edge right below the
+    /// header. Applied as a second mask over the left-edge mask (the
+    /// two intersect). It masks only the lyrics scroll view, which
+    /// sits below the title row, so the header stays fully sharp.
+    private var landscapeLyricsTopMask: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black.opacity(0.45), location: 0.06),
+                .init(color: .black.opacity(0.85), location: 0.11),
+                .init(color: .black, location: 0.16),
+                .init(color: .black, location: 1),
+            ],
+            startPoint: .top, endPoint: .bottom
         )
     }
 
@@ -473,7 +510,12 @@ struct KaraokeLyricsView: View {
                 portraitLyricsScrim
             }
         }
+        // Edge feathering, rendered per orientation: portrait fades
+        // top+bottom; landscape fades the left (cover) edge AND the
+        // top edge under the title row — two sequential masks, which
+        // intersect, so a line near the top-left corner fades on both.
         .mask(isLandscape ? AnyView(landscapeLyricsEdgeMask) : AnyView(portraitLyricsEdgeMask))
+        .mask(isLandscape ? AnyView(landscapeLyricsTopMask) : AnyView(Color.black))
     }
 
     /// Which provider the lyrics came from (e.g. "QQ音乐"), as a floating
