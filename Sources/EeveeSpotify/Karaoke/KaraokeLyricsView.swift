@@ -435,6 +435,21 @@ struct KaraokeLyricsView: View {
     /// its own scrim, but it does not reach up here) makes the white
     /// text/icons read on any cover. Text also carries a soft shadow as
     /// a second layer of readability.
+    // Header glow matching the active lyric line's peak word glow
+    /// (KaraokeWordView at glow = 1): same light-blue halo colour and
+    // opacity cap, radius scaled by font size (0.3em CJK / 0.4em
+    // otherwise), both driven by the user's glow-intensity setting —
+    // 0 turns the header glow off with the lyrics'. Read from the
+    // live @State options so menu slider drags preview immediately.
+    private var headerGlowColor: Color {
+        Color(red: 0.47, green: 0.75, blue: 1.0)
+            .opacity(min(1, 0.55 * max(0, options.glowIntensity)))
+    }
+
+    private func headerGlowRadius(fontSize: CGFloat, text: String) -> CGFloat {
+        fontSize * (text.containsCJK ? 0.3 : 0.4) * CGFloat(max(0, options.glowIntensity))
+    }
+
     private var titleRow: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
@@ -443,6 +458,7 @@ struct KaraokeLyricsView: View {
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
                         .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
+                        .shadow(color: headerGlowColor, radius: headerGlowRadius(fontSize: 22, text: title))
                         .lineLimit(1)
                 }
                 if let artist = headerArtist, !artist.isEmpty {
@@ -450,6 +466,7 @@ struct KaraokeLyricsView: View {
                         .font(.system(size: 16, weight: .regular))
                         .foregroundColor(.white.opacity(0.85))
                         .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
+                        .shadow(color: headerGlowColor, radius: headerGlowRadius(fontSize: 16, text: artist))
                         .lineLimit(1)
                 }
             }
