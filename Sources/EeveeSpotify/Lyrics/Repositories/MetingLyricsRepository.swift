@@ -328,20 +328,39 @@ class MetingLyricsRepository: LyricsRepository {
     }
 
     /// Attaches per-line Chinese translations to a karaoke DTO.
-    /// `timed` entries (startMs, text) match the nearest lyric line
-    /// within 1.5s; lines without a close entry keep nil. Translation
-    /// text comes only from the provider's own field (NetEase tlyric,
-    /// QQ trans, Kugou language) — never fabricated.
-    func attachTranslations(_ timed: [(startMs: Int, text: String)], to karaoke: inout KaraokeLyricsDto) {
+    /// `timed` entries (startMs, text) match lyric lines within 2s,
+    /// greedily by smallest time delta, each entry used at most once
+    /// (the old nearest-per-line pass could stamp the same translation
+    /// under several adjacent lines). Lines without a close entry keep
+    /// nil; lines that already carry a translation are left alone.
+    /// Translation text comes only from the provider's own field
+    /// (NetEase tlyric, QQ trans, Kugou language) — never fabricated.
+    /// Returns how many lines got a translation.
+    @discardableResult
+    func attachTranslations(_ timed: [(startMs: Int, text: String)], to karaoke: inout KaraokeLyricsDto) -> Int {
         let usable = timed.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
-        guard !usable.isEmpty else { return }
-        for index in karaoke.lines.indices {
-            let start = karaoke.lines[index].startMs
-            if let best = usable.min(by: { abs($0.startMs - start) < abs($1.startMs - start) }),
-               abs(best.startMs - start) <= 1500 {
-                karaoke.lines[index].translation = best.text.trimmingCharacters(in: .whitespaces)
+        guard !usable.isEmpty else { return 0 }
+        var pairs: [(delta: Int, line: Int, entry: Int)] = []
+        for (lineIndex, line) in karaoke.lines.enumerated() where line.translation == nil {
+            for (entryIndex, entry) in usable.enumerated() {
+                let delta = abs(entry.startMs - line.startMs)
+                if delta <= 2000 {
+                    pairs.append((delta, lineIndex, entryIndex))
+                }
             }
         }
+        pairs.sort { $0.delta < $1.delta }
+        var usedLines = Set<Int>()
+        var usedEntries = Set<Int>()
+        var attached = 0
+        for pair in pairs where !usedLines.contains(pair.line) && !usedEntries.contains(pair.entry) {
+            usedLines.insert(pair.line)
+            usedEntries.insert(pair.entry)
+            karaoke.lines[pair.line].translation =
+                usable[pair.entry].text.trimmingCharacters(in: .whitespaces)
+            attached += 1
+        }
+        return attached
     }
 
     /// Fetches LRC text from a complete lyrics URL (the Meting `lrc` field).
@@ -514,6 +533,10 @@ private struct NetEaseSearchResult: Decodable {
 /// `lrc` is absent when the track has no lyrics.
 private struct NetEaseLyricResponse: Decodable {
     var lrc: NetEaseLrc?
+    /// Chinese translation LRC (requested with tv=-1). Was previously
+    /// not decoded at all, so the legacy endpoint's translation was
+    /// silently dropped.
+    var tlyric: NetEaseLrc?
 }
 
 private struct NetEaseLrc: Decodable {
@@ -687,6 +710,62 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
         return lyric
     }
 
+    /// Timed translation entries from a tlyric LRC string (empty when
+    /// absent/untimed). Credit lines at 0ms are kept; the greedy
+    /// unique attach decides what actually lands under a line.
+    private static func timedTranslationLines(
+        from tlyric: String?,
+        parse: (String) -> (lines: [LyricsLineDto], timeSynced: Bool)
+    ) -> [(startMs: Int, text: String)] {
+        guard let tlyric, !tlyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return []
+        }
+        let (lines, _) = parse(tlyric)
+        return lines.compactMap { line in
+            line.offsetMs.map { (startMs: $0, text: line.content) }
+        }
+    }
+
+    /// Chinese translation lines for a NetEase song id via the legacy
+    /// endpoint (tv=-1). Empty when the song has no translation.
+    private func directTranslationLines(songId: Int, deadline: Date? = nil) throws -> [(startMs: Int, text: String)] {
+        var components = URLComponents(string: "https://music.163.com/api/song/lyric")!
+        components.queryItems = [
+            URLQueryItem(name: "os", value: "pc"),
+            URLQueryItem(name: "id", value: String(songId)),
+            URLQueryItem(name: "lv", value: "-1"),
+            URLQueryItem(name: "kv", value: "-1"),
+            URLQueryItem(name: "tv", value: "-1"),
+        ]
+        guard let url = components.url else {
+            throw LyricsError.decodingError
+        }
+        let data = try fetchData(from: url, headers: Self.neteaseHeaders, deadline: deadline)
+        let response = try JSONDecoder().decode(NetEaseLyricResponse.self, from: data)
+        return Self.timedTranslationLines(from: response.tlyric?.lyric, parse: parseLRC)
+    }
+
+    /// Translation-only lookup for the supplement pass: search, match
+    /// title+artist (same rule as the chain), fetch tlyric. Used when
+    /// an earlier provider (Qishui has no translation field) won the
+    /// word-timing chain for a foreign song. Empty on any miss.
+    func translationLines(title: String, artist: String, deadline: Date?) -> [(startMs: Int, text: String)] {
+        let strippedTitle = title.strippedTrackTitle
+        for keyword in ["\(strippedTitle) \(artist)", strippedTitle] {
+            if let deadline, deadline.timeIntervalSinceNow <= 0 { return [] }
+            guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty,
+                  let songs = try? searchSongs(keyword),
+                  let song = bestMatch(songs: songs, title: strippedTitle, artist: artist) else {
+                continue
+            }
+            let lines = (try? directTranslationLines(songId: song.id, deadline: deadline)) ?? []
+            writeDebugLog("[网易云音乐] translation supplement match '\(song.name)' / '\(song.artistNames)' id=\(song.id) lines=\(lines.count)")
+            return lines
+        }
+        writeDebugLog("[网易云音乐] translation supplement: no match for '\(title)' / '\(artist)'")
+        return []
+    }
+
     /// Parses YRC text into line DTOs plus a word-timed karaoke DTO.
     /// Credit lines (JSON objects) are skipped. Word timing is REAL
     /// (absolute ms from NetEase) — never averaged from a line duration.
@@ -756,9 +835,15 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
     /// Throws noSuchSong when the song has no YRC (line-only songs do
     /// NOT count as a hit under Brandy's word-first rule).
     private func directWordLyrics(songId: Int) throws -> (lines: [LyricsLineDto], karaoke: KaraokeLyricsDto) {
+        // lv/kv/tv/yv are the client's cached lyric versions; -1 means
+        // "send everything". The old 0s told the server translation
+        // version 0 was already held, so `tlyric` came back absent
+        // and foreign songs never showed a Chinese translation
+        // (on-device report 2026-12-12). The legacy endpoint below
+        // already used -1.
         guard let params = eapiParams(
                 urlPath: "/api/song/lyric/v1",
-                object: ["id": songId, "lv": 0, "kv": 0, "tv": 0, "yv": 0]
+                object: ["id": songId, "lv": -1, "kv": -1, "tv": -1, "yv": -1, "rv": -1]
               ),
               let url = URL(string: "https://interface.music.163.com/eapi/song/lyric/v1") else {
             throw LyricsError.decodingError
@@ -774,15 +859,18 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
             writeDebugLog("[网易云音乐] YRC for song \(songId) parsed to no word lines")
             throw LyricsError.noSuchSong
         }
-        if let tlyric = response.tlyric?.lyric, !tlyric.isEmpty {
-            let (translationLines, _) = parseLRC(tlyric)
-            attachTranslations(
-                translationLines.compactMap { line in
-                    line.offsetMs.map { (startMs: $0, text: line.content) }
-                },
-                to: &karaoke
-            )
-            writeDebugLog("[网易云音乐] tlyric attached for song \(songId) (\(translationLines.count) lines)")
+        var translation = Self.timedTranslationLines(from: response.tlyric?.lyric, parse: parseLRC)
+        if translation.isEmpty {
+            // eapi sometimes omits tlyric even with tv=-1; the legacy
+            // endpoint is the same data with the translation decoded.
+            translation = (try? directTranslationLines(songId: songId)) ?? []
+            writeDebugLog("[网易云音乐] tlyric absent in eapi for song \(songId), legacy fallback lines=\(translation.count)")
+        }
+        if !translation.isEmpty {
+            let attached = attachTranslations(translation, to: &karaoke)
+            writeDebugLog("[网易云音乐] tlyric for song \(songId): translationLines=\(translation.count) attached=\(attached)/\(karaoke.lines.count)")
+        } else {
+            writeDebugLog("[网易云音乐] no tlyric for song \(songId)")
         }
         return (lines, karaoke)
     }
@@ -1203,6 +1291,13 @@ final class KugouLyricsRepository: MetingLyricsRepository {
 
         var lines: [LyricsLineDto] = []
         var karaokeLines: [KaraokeLineDto] = []
+        // Ordinal of each kept line among ALL timed lines in the file.
+        // The [language:] translation arrays are indexed by timed
+        // line, including empty ones this parser skips — aligning by
+        // kept-line index (or requiring equal counts) dropped every
+        // translation whenever one timed line was empty.
+        var sourceIndices: [Int] = []
+        var timedLineCount = 0
 
         for rawLine in content.components(separatedBy: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -1211,6 +1306,8 @@ final class KugouLyricsRepository: MetingLyricsRepository {
             let fullRange = NSRange(location: 0, length: nsLine.length)
             guard let lineMatch = lineRegex.firstMatch(in: line, range: fullRange),
                   lineMatch.range.location == 0 else { continue }
+            let sourceIndex = timedLineCount
+            timedLineCount += 1
             let lineStart = Int(nsLine.substring(with: lineMatch.range(at: 1))) ?? 0
             let lineDuration = Int(nsLine.substring(with: lineMatch.range(at: 2))) ?? 0
 
@@ -1243,24 +1340,34 @@ final class KugouLyricsRepository: MetingLyricsRepository {
                 startMs: lineStart,
                 endMs: max(lineStart + lineDuration, syllables.map(\.endMs).max() ?? lineStart)
             ))
+            sourceIndices.append(sourceIndex)
         }
 
         lines.sort { ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0) }
-        karaokeLines.sort { $0.startMs < $1.startMs }
+        // Keep sourceIndices paired with their lines through the sort.
+        let paired = zip(karaokeLines, sourceIndices).sorted { $0.0.startMs < $1.0.startMs }
+        karaokeLines = paired.map { $0.0 }
+        sourceIndices = paired.map { $0.1 }
         guard !lines.isEmpty, !karaokeLines.isEmpty else { return ([], nil) }
         // [language:<base64 JSON>] carries translation (type 1) and
-        // romanization (type 0) as per-line word arrays. Attach the
-        // translation only when its line count matches exactly —
-        // index alignment on a mismatched count would put wrong
-        // translations under lines.
-        if let translations = Self.krcTranslations(content),
-           translations.count == karaokeLines.count {
-            for index in karaokeLines.indices {
-                let text = translations[index].trimmingCharacters(in: .whitespaces)
+        // romanization (type 0) as per-line word arrays, indexed by
+        // timed line in the file. Attach by source index; a count
+        // mismatch no longer discards everything (empty timed lines
+        // the parser skipped used to break the exact-count check),
+        // and indices past the array simply get nothing.
+        if let translations = Self.krcTranslations(content) {
+            var attached = 0
+            for index in karaokeLines.indices where sourceIndices[index] < translations.count {
+                let text = translations[sourceIndices[index]]
+                    .trimmingCharacters(in: .whitespaces)
                 if !text.isEmpty {
                     karaokeLines[index].translation = text
+                    attached += 1
                 }
             }
+            writeDebugLog("[酷狗音乐] KRC language translation: entries=\(translations.count) timedLines=\(timedLineCount) attached=\(attached)/\(karaokeLines.count)")
+        } else {
+            writeDebugLog("[酷狗音乐] KRC has no [language:] translation (timedLines=\(timedLineCount))")
         }
         let karaoke = KaraokeLyricsDto(
             lines: karaokeLines, songWriters: [], providerCode: nil, providerName: "酷狗音乐"
@@ -1282,9 +1389,23 @@ final class KugouLyricsRepository: MetingLyricsRepository {
                   let blocks = json["content"] as? [[String: Any]] else {
                 return nil
             }
-            for block in blocks where (block["type"] as? Int) == 1 {
-                guard let lyricContent = block["lyricContent"] as? [[String]] else { continue }
-                return lyricContent.map { $0.joined() }
+            for block in blocks {
+                // `type` arrives as Int or NSNumber depending on the
+                // JSON bridge; lyricContent is per-line word arrays,
+                // but flat string arrays are seen in the wild too.
+                let type = (block["type"] as? NSNumber)?.intValue ?? block["type"] as? Int
+                guard type == 1 else { continue }
+                if let lyricContent = block["lyricContent"] as? [[String]] {
+                    return lyricContent.map { $0.joined() }
+                }
+                if let lyricContent = block["lyricContent"] as? [String] {
+                    return lyricContent
+                }
+                if let lyricContent = block["lyricContent"] as? [[Any]] {
+                    return lyricContent.map { words in
+                        words.compactMap { $0 as? String }.joined()
+                    }
+                }
             }
             return nil
         }
@@ -1790,12 +1911,22 @@ final class QQMusicLyricsRepository: LyricsRepository {
                 }
             }
             if translation.isEmpty {
-                let (lrcLines, _) = meting.parseLRC(trans)
-                translation = lrcLines.compactMap { line in
-                    line.offsetMs.map { (startMs: $0, text: line.content) }
+                // Plain LRC, or base64 LRC (decodeQrcPayload only
+                // accepts base64 that yields QRC text, so a base64
+                // LRC translation used to fall through both parsers).
+                let candidates = [trans,
+                                  Data(base64Encoded: trans.trimmingCharacters(in: .whitespacesAndNewlines))
+                                      .flatMap { String(data: $0, encoding: .utf8) }].compactMap { $0 }
+                for candidate in candidates where translation.isEmpty {
+                    let (lrcLines, _) = meting.parseLRC(candidate)
+                    translation = lrcLines.compactMap { line in
+                        line.offsetMs.map { (startMs: $0, text: line.content) }
+                    }
                 }
             }
             writeDebugLog("[QQ音乐] trans for songmid=\(songmid): chars=\(trans.count) translationLines=\(translation.count)")
+        } else {
+            writeDebugLog("[QQ音乐] no trans for songmid=\(songmid) (payload keys=\(payload?.keys.sorted().joined(separator: ",") ?? "nil"))")
         }
         return (text, translation)
     }
@@ -1894,7 +2025,8 @@ final class QQMusicLyricsRepository: LyricsRepository {
             throw LyricsError.noSuchSong
         }
         if !translation.isEmpty {
-            meting.attachTranslations(translation, to: &karaoke)
+            let attached = meting.attachTranslations(translation, to: &karaoke)
+            writeDebugLog("[QQ音乐] trans attached=\(attached)/\(karaoke.lines.count) for '\(title)'")
         }
         let cover = coverURL(forAlbumMid: albumMid)
         var karaokeWithCover = karaoke
@@ -1912,6 +2044,28 @@ final class QQMusicLyricsRepository: LyricsRepository {
             providerCredit: "QQ音乐",
             coverArtURL: cover
         )
+    }
+
+    /// Translation-only lookup for the supplement pass: search, match
+    /// title+artist, fetch the musicu payload and keep only its
+    /// `trans` lines. Used when an earlier provider (Qishui has no
+    /// translation field) won the word-timing chain for a foreign
+    /// song. Empty on any miss.
+    func translationLines(title: String, artist: String, deadline: Date?) -> [(startMs: Int, text: String)] {
+        let strippedTitle = title.strippedTrackTitle
+        for keyword in ["\(strippedTitle) \(artist)", strippedTitle] {
+            if let deadline, deadline.timeIntervalSinceNow <= 0 { return [] }
+            guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty,
+                  let songs = try? searchSongs(keyword, deadline: deadline),
+                  let song = bestMatch(songs: songs, title: strippedTitle, artist: artist) else {
+                continue
+            }
+            let lines = (try? qrcText(songmid: song.songmid, deadline: deadline))?.translation ?? []
+            writeDebugLog("[QQ音乐] translation supplement match '\(song.name)' / '\(song.singer)' songmid=\(song.songmid) lines=\(lines.count)")
+            return lines
+        }
+        writeDebugLog("[QQ音乐] translation supplement: no match for '\(title)' / '\(artist)'")
+        return []
     }
 
     /// Best match for the requested track. BOTH title and artist must
@@ -2106,5 +2260,120 @@ final class QQMusicLyricsRepository: LyricsRepository {
             writeDebugLog("[QQ音乐] No QQ QRC word lyrics for '\(query.title)' / '\(query.primaryArtist)' (\(error)), falling through to 网易云音乐 YRC")
             return try neteaseFallback.getLyrics(query, options: options, lineFallback: lineFallback)
         }
+    }
+}
+
+/// Translation supplement for foreign songs whose word-timing winner
+/// carries no Chinese translation. Qishui sits first in the chain and
+/// has no translation field at all, so a foreign song it wins never
+/// reached NetEase tlyric / QQ trans — the structural reason the
+/// menu's 外文附加翻译 toggle appeared to do nothing (on-device
+/// report 2026-12-12). This pass runs AFTER the chain, in the
+/// background: it keeps the winning provider's word timing untouched,
+/// only merges translation lines from NetEase, then QQ, into the
+/// published karaoke DTO and re-publishes it (the store serial bump
+/// makes the open view swap same-track lyrics, like manual match).
+/// Any failure leaves the main lyrics exactly as they were.
+enum TranslationSupplement {
+    private static let lock = NSLock()
+    private static var inFlight = Set<String>()
+
+    /// Schedules the supplement when it can help: toggle on, karaoke
+    /// lyrics published for the track, mostly non-Han text, and
+    /// translations missing on most lines. Cheap checks run inline;
+    /// the network part is backgrounded with an 8s deadline.
+    static func scheduleIfNeeded(trackId: String, title: String, artist: String) {
+        guard !trackId.isEmpty, UserDefaults.karaokeOptions.showTranslation,
+              let karaoke = KaraokeLyricsStore.shared.lyrics(forTrackId: trackId),
+              !karaoke.lines.isEmpty else {
+            return
+        }
+        let translated = karaoke.lines.filter { $0.translation != nil }.count
+        guard translated * 4 < karaoke.lines.count else { return }
+        let (han, other) = scriptCounts(in: karaoke)
+        guard other >= 20, other > han else {
+            writeDebugLog("[翻译补查] skip '\(title)': not foreign (han=\(han) other=\(other) translated=\(translated)/\(karaoke.lines.count))")
+            return
+        }
+        lock.lock()
+        let inserted = inFlight.insert(trackId).inserted
+        lock.unlock()
+        guard inserted else { return }
+        let provider = karaoke.providerName ?? ""
+        writeDebugLog("[翻译补查] start '\(title)' / '\(artist)' provider=\(provider) han=\(han) other=\(other) translated=\(translated)/\(karaoke.lines.count)")
+        DispatchQueue.global(qos: .utility).async {
+            defer {
+                lock.lock()
+                inFlight.remove(trackId)
+                lock.unlock()
+            }
+            run(trackId: trackId, title: title, artist: artist, provider: provider)
+        }
+    }
+
+    private static func run(trackId: String, title: String, artist: String, provider: String) {
+        let deadline = Date().addingTimeInterval(8)
+        // NetEase tlyric first (most complete for foreign songs),
+        // then QQ trans; skip the provider that already won without
+        // a translation — re-asking it cannot help.
+        var timed: [(startMs: Int, text: String)] = []
+        var source = ""
+        if provider != "网易云音乐" {
+            timed = NetEaseLyricsRepository.shared.translationLines(
+                title: title, artist: artist, deadline: deadline)
+            source = "网易云音乐"
+        }
+        if timed.isEmpty, provider != "QQ音乐", deadline.timeIntervalSinceNow > 0 {
+            timed = QQMusicLyricsRepository.shared.translationLines(
+                title: title, artist: artist, deadline: deadline)
+            source = "QQ音乐"
+        }
+        guard !timed.isEmpty else {
+            writeDebugLog("[翻译补查] no translation found for '\(title)' / '\(artist)'")
+            return
+        }
+        // Merge into whatever is published NOW (the track may have
+        // been re-fetched or manually re-matched meanwhile); only
+        // touch it if it is still the same lyrics shape.
+        guard var karaoke = KaraokeLyricsStore.shared.lyrics(forTrackId: trackId) else {
+            writeDebugLog("[翻译补查] lyrics gone for \(trackId), dropping \(timed.count) lines from \(source)")
+            return
+        }
+        let attacher = MetingLyricsRepository(server: .netease, providerCredit: source)
+        let attached = attacher.attachTranslations(timed, to: &karaoke)
+        guard attached > 0 else {
+            writeDebugLog("[翻译补查] \(source) gave \(timed.count) lines for '\(title)' but none aligned within 2s")
+            return
+        }
+        KaraokeLyricsStore.shared.set(trackId: trackId, lyrics: karaoke)
+        writeDebugLog("[翻译补查] merged \(source) translation into '\(title)': attached=\(attached)/\(karaoke.lines.count)")
+    }
+
+    /// Han vs other-script letter counts over all lyric lines.
+    /// Kana/Hangul/Latin/Cyrillic/Greek/Hebrew/Arabic count as other;
+    /// punctuation, digits and spaces count as neither.
+    private static func scriptCounts(in karaoke: KaraokeLyricsDto) -> (han: Int, other: Int) {
+        var han = 0
+        var other = 0
+        for line in karaoke.lines {
+            for scalar in line.plainText.unicodeScalars {
+                switch scalar.value {
+                case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF:
+                    han += 1
+                case 0x0041...0x005A, 0x0061...0x007A,   // Latin
+                     0x00C0...0x024F,                     // Latin extended
+                     0x0370...0x03FF,                     // Greek
+                     0x0400...0x04FF,                     // Cyrillic
+                     0x0590...0x05FF,                     // Hebrew
+                     0x0600...0x06FF,                     // Arabic
+                     0x3040...0x30FF,                     // Hiragana/Katakana
+                     0xAC00...0xD7AF:                     // Hangul
+                    other += 1
+                default:
+                    break
+                }
+            }
+        }
+        return (han, other)
     }
 }

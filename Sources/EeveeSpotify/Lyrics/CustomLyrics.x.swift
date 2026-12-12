@@ -240,6 +240,11 @@ private func loadCustomLyricsForTrackIdUncoalesced(_ trackId: String) throws -> 
 
     writeDebugLog("[Lyrics] \(trackId): \(source.description), \(lyricsDto.lines.count) lines, synced=\(lyricsDto.timeSynced), metadata=\(metadataStep), reportedId=\(reportedTrackId ?? "nil")")
     publishLineSyncedKaraokeLyrics(lyricsDto, trackId: searchQuery.spotifyTrackId, source: source, since: karaokeMark)
+    // Foreign song whose winner has no translation (Qishui first in
+    // the chain, no translation field): merge NetEase/QQ translation
+    // in the background without touching word timing.
+    TranslationSupplement.scheduleIfNeeded(
+        trackId: searchQuery.spotifyTrackId, title: searchQuery.title, artist: searchQuery.primaryArtist)
     savePlaybackLyrics(trackId: searchQuery.spotifyTrackId, dto: lyricsDto, source: source)
 
     let lyrics = Lyrics.with {
@@ -329,6 +334,8 @@ private func loadCustomLyricsForCurrentTrack() throws -> Lyrics {
     lyricsState.loadedSuccessfully = true
 
     publishLineSyncedKaraokeLyrics(lyricsDto, trackId: searchQuery.spotifyTrackId, source: source, since: karaokeMark)
+    TranslationSupplement.scheduleIfNeeded(
+        trackId: searchQuery.spotifyTrackId, title: searchQuery.title, artist: searchQuery.primaryArtist)
 
     let lyrics = Lyrics.with {
         $0.data = lyricsDto.toSpotifyLyricsData(source: source.description)
