@@ -453,23 +453,31 @@ private var nowPlayingFetchesInFlight: Set<String> = []
 /// The id-keyed fetch can't serve this: its metadata resolution
 /// rightly refuses Now Playing metadata for an unconfirmed id, and a
 /// synthetic key is not a Spotify id the Web API could resolve.
-/// Manual-match overrides are keyed by real track id, so they don't
-/// apply here; once the real id arrives the normal fetch (with the
-/// override) takes over. Nothing is saved to the offline store under
-/// a synthetic key.
-func fetchLyricsForNowPlaying(title: String, artist: String, storeKey: String) {
+/// A manual-match override saved under `storeKey` (the display key)
+/// wins over the chain here too — previously this path ignored
+/// overrides entirely, so a pick made while the view was on the
+/// synthetic key never showed. Nothing is saved to the offline store
+/// under a synthetic key. `force` bypasses the in-flight dedupe
+/// (manual-match clear re-running the chain on purpose).
+func fetchLyricsForNowPlaying(title: String, artist: String, storeKey: String,
+                              force: Bool = false,
+                              completion: ((Bool) -> Void)? = nil) {
     guard UserDefaults.lyricsSource.isReplacingLyrics,
-          !title.isEmpty, !artist.isEmpty, !storeKey.isEmpty else { return }
+          !title.isEmpty, !artist.isEmpty, !storeKey.isEmpty else {
+        if let completion { DispatchQueue.main.async { completion(false) } }
+        return
+    }
     nowPlayingFetchLock.lock()
-    guard !nowPlayingFetchesInFlight.contains(storeKey) else {
+    guard force || !nowPlayingFetchesInFlight.contains(storeKey) else {
         nowPlayingFetchLock.unlock()
         writeDebugLog("[Lyrics] nowplaying fetch already in flight for \(title) / \(artist) (key \(storeKey))")
+        if let completion { DispatchQueue.main.async { completion(false) } }
         return
     }
     nowPlayingFetchesInFlight.insert(storeKey)
     nowPlayingFetchLock.unlock()
 
-    writeDebugLog("[Lyrics] nowplaying fetch triggered: \(title) / \(artist) (key \(storeKey))")
+    writeDebugLog("[Lyrics] nowplaying fetch triggered: \(title) / \(artist) (key \(storeKey), force=\(force))")
     DispatchQueue.global(qos: .userInitiated).async {
         defer {
             nowPlayingFetchLock.lock()
@@ -480,65 +488,135 @@ func fetchLyricsForNowPlaying(title: String, artist: String, storeKey: String) {
         let karaokeMark = KaraokeLyricsStore.shared.mark()
         defer { KaraokeLyricsStore.shared.settle(trackId: storeKey, since: karaokeMark) }
         do {
-            let lyricsDto = try QishuiLyricsRepository.shared.getLyrics(searchQuery, options: UserDefaults.lyricsOptions)
+            let lyricsDto: LyricsDto
+            if let manual = ManualLyricsOverrideStore.shared.override(forTrackId: storeKey),
+               let dto = try? ManualLyricsOverrideStore.shared.fetchOverrideLyrics(manual, spotifyTrackId: storeKey) {
+                writeDebugLog("[Lyrics] \(storeKey): manual match (\(manual.provider.description)) via nowplaying fetch")
+                lyricsDto = dto
+            } else {
+                lyricsDto = try QishuiLyricsRepository.shared.getLyrics(searchQuery, options: UserDefaults.lyricsOptions)
+            }
             let source = LyricsSource.fromProviderCredit(lyricsDto.providerCredit)
             // Word-timed providers publish to the store during the
             // fetch; line-only results need the line-synced publish.
             publishLineSyncedKaraokeLyrics(lyricsDto, trackId: storeKey, source: source, since: karaokeMark)
             TranslationSupplement.scheduleIfNeeded(trackId: storeKey, title: title, artist: artist)
-            writeDebugLog("[Lyrics] nowplaying fetch complete: \(title) / \(artist), \(source.description), \(lyricsDto.lines.count) lines (key \(storeKey))")
+            let karaoke = KaraokeLyricsStore.shared.lyrics(forTrackId: storeKey)
+            writeDebugLog("[Lyrics] nowplaying fetch complete: \(title) / \(artist), \(source.description), \(lyricsDto.lines.count) lines, karaoke lines=\(karaoke?.lines.count ?? 0) (key \(storeKey))")
+            if let completion { DispatchQueue.main.async { completion(karaoke != nil) } }
         } catch {
             writeDebugLog("[Lyrics] nowplaying fetch failed: \(title) / \(artist): \(error) (key \(storeKey))")
+            if let completion { DispatchQueue.main.async { completion(false) } }
         }
     }
 }
 
-/// Manual-match pick/clear: re-run the fetch for the playing track NOW
-/// and publish the result, instead of only persisting the override and
-/// waiting for Spotify to ask again (it caches lyrics per track, so the
-/// pick appeared to do nothing — on-device report 2026-12-12). The fetch
-/// itself checks the manual override first, so this applies the pick;
-/// after a clear it re-runs the automatic chain. Completion runs on the
-/// main queue with whether lyrics were produced.
-func forceRefreshLyricsAfterManualMatch(trackId: String, completion: @escaping (Bool) -> Void) {
+/// Every store key a manual-match result must be published under so
+/// the open view refreshes immediately: the pick key, the view's
+/// display key (synthetic Now Playing key included), and the tracker
+/// real id — minus the stale previous-song id the view is ignoring.
+private func manualMatchPublishKeys(pickKey: String) -> [String] {
+    let displayKey = KaraokeLyricsStore.shared.currentDisplayKey()
+    let stale = KaraokeLyricsStore.shared.currentDisplayStaleTrackId()
+    let reported = KaraokePlaybackTracker.shared.currentTrackId()
+    var keys: [String] = []
+    for key in [pickKey, displayKey, reported] {
+        if let key, !key.isEmpty, key != stale, !keys.contains(key) {
+            keys.append(key)
+        }
+    }
+    return keys
+}
+
+/// Copy the karaoke entry published under `primary` to every other
+/// publish key (serial bump per key, so the view's same-track serial
+/// check swaps the shown lyrics). Returns the entry, if any.
+private func publishKaraokeToManualMatchKeys(primary: String, keys: [String]) -> KaraokeLyricsDto? {
+    guard let karaoke = KaraokeLyricsStore.shared.lyrics(forTrackId: primary) else { return nil }
+    for key in keys where key != primary {
+        KaraokeLyricsStore.shared.set(trackId: key, lyrics: karaoke)
+    }
+    writeDebugLog("[Lyrics] manual match published: pick=\(primary) keys=\(keys) lines=\(karaoke.lines.count) provider=\(karaoke.providerName ?? "nil")")
+    return karaoke
+}
+
+/// Manual-match pick/clear: fetch and publish NOW under every live
+/// key (display/synthetic + real id), instead of only persisting the
+/// override and waiting for Spotify to ask again (it caches lyrics
+/// per track, so the pick appeared to do nothing — on-device report
+/// 2026-12-12; recurred after be474ae when the view displayed the
+/// synthetic Now Playing key while the pick published under the
+/// tracker id). A pick fetches the override directly (no metadata
+/// resolution to fail); a clear re-runs the automatic chain — via
+/// the Now Playing title/artist when the display key is synthetic,
+/// since the id-keyed fetch can't resolve a synthetic key.
+/// Completion runs on the main queue with whether lyrics were
+/// published to the display key.
+func forceRefreshLyricsAfterManualMatch(trackId: String, title: String = "", artist: String = "",
+                                        completion: @escaping (Bool) -> Void) {
     guard !trackId.isEmpty else {
         DispatchQueue.main.async { completion(false) }
         return
     }
-    // Any prefetched payload for this track predates the pick.
-    if prefetchedResult?.trackId == trackId {
+    let keys = manualMatchPublishKeys(pickKey: trackId)
+    // Any prefetched payload for these keys predates the pick.
+    if let prefetched = prefetchedResult, keys.contains(prefetched.trackId) {
         prefetchedResult = nil
     }
-    writeDebugLog("[Lyrics] manual match change: force-refreshing lyrics for \(trackId)")
+    let override = keys.lazy.compactMap {
+        ManualLyricsOverrideStore.shared.override(forTrackId: $0)
+    }.first
+    writeDebugLog("[Lyrics] manual match change: pick=\(trackId) publish keys=\(keys) override=\(override?.provider.description ?? "none (clear)")")
     DispatchQueue.global(qos: .userInitiated).async {
+        if let manual = override {
+            // Pick: direct override fetch first. Word-timed providers
+            // publish under trackId during the fetch; line-only picks
+            // need the line-synced publish. Then copy to every key.
+            let karaokeMark = KaraokeLyricsStore.shared.mark()
+            do {
+                let dto = try ManualLyricsOverrideStore.shared.fetchOverrideLyrics(manual, spotifyTrackId: trackId)
+                let source = LyricsSource.fromProviderCredit(dto.providerCredit)
+                if !KaraokeLyricsStore.shared.wasSet(trackId: trackId, since: karaokeMark),
+                   let karaoke = KaraokeLyricsDto.lineSynced(from: dto, providerName: source.description) {
+                    KaraokeLyricsStore.shared.set(trackId: trackId, lyrics: karaoke)
+                }
+                // Native lyrics payload for the next Spotify request,
+                // when the pick key is a real track id.
+                if !trackId.hasPrefix("nowplaying:") {
+                    let lyrics = Lyrics.with {
+                        $0.data = dto.toSpotifyLyricsData(source: source.description)
+                    }
+                    if let data = try? lyrics.serializedData() {
+                        prefetchedResult = PrefetchedLyrics(trackId: trackId, source: .defaultSource, data: data)
+                    }
+                }
+                let karaoke = publishKaraokeToManualMatchKeys(primary: trackId, keys: keys)
+                writeDebugLog("[Lyrics] manual match applied for \(trackId): karaoke lines=\(karaoke?.lines.count ?? 0) provider=\(karaoke?.providerName ?? "nil")")
+                DispatchQueue.main.async { completion(karaoke != nil) }
+                return
+            } catch {
+                writeDebugLog("[Lyrics] manual match direct override fetch failed for \(trackId): \(error), falling back to full refresh")
+            }
+        }
+        // Clear (or direct fetch failed): re-run the automatic chain.
+        if trackId.hasPrefix("nowplaying:") {
+            fetchLyricsForNowPlaying(title: title, artist: artist, storeKey: trackId, force: true) { applied in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let karaoke = publishKaraokeToManualMatchKeys(primary: trackId, keys: keys)
+                    DispatchQueue.main.async { completion(applied && karaoke != nil) }
+                }
+            }
+            return
+        }
         do {
             let lyrics = try loadCustomLyricsForTrackId(trackId)
             if let data = try? lyrics.serializedData() {
                 prefetchedResult = PrefetchedLyrics(trackId: trackId, source: .defaultSource, data: data)
             }
-            let karaoke = KaraokeLyricsStore.shared.lyrics(forTrackId: trackId)
+            let karaoke = publishKaraokeToManualMatchKeys(primary: trackId, keys: keys)
             writeDebugLog("[Lyrics] manual match applied for \(trackId): karaoke lines=\(karaoke?.lines.count ?? 0) provider=\(karaoke?.providerName ?? "nil")")
-            DispatchQueue.main.async { completion(true) }
+            DispatchQueue.main.async { completion(karaoke != nil) }
         } catch {
-            // The full fetch resolves title/artist before it ever looks
-            // at the override; if that metadata step fails, fetch the
-            // picked lyrics directly (no metadata needed) and publish
-            // them for the custom view.
-            let karaokeMark = KaraokeLyricsStore.shared.mark()
-            if let manual = ManualLyricsOverrideStore.shared.override(forTrackId: trackId),
-               let dto = try? ManualLyricsOverrideStore.shared.fetchOverrideLyrics(manual, spotifyTrackId: trackId) {
-                let source = LyricsSource.fromProviderCredit(dto.providerCredit)
-                // Word-timed providers publish during the fetch; line-only
-                // picks (Kugou Meting, QQ/NetEase LRC fallback) need the
-                // line-synced publish, replacing whatever was shown.
-                if !KaraokeLyricsStore.shared.wasSet(trackId: trackId, since: karaokeMark),
-                   let karaoke = KaraokeLyricsDto.lineSynced(from: dto, providerName: source.description) {
-                    KaraokeLyricsStore.shared.set(trackId: trackId, lyrics: karaoke)
-                }
-                writeDebugLog("[Lyrics] manual match applied via direct override fetch for \(trackId) (full refresh failed: \(error))")
-                DispatchQueue.main.async { completion(true) }
-                return
-            }
             writeDebugLog("[Lyrics] manual match force-refresh failed for \(trackId): \(error)")
             DispatchQueue.main.async { completion(false) }
         }

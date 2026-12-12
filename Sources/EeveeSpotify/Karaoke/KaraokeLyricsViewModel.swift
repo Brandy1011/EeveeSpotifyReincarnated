@@ -104,9 +104,18 @@ final class KaraokeLyricsViewModel: ObservableObject {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.sync()
         }
+        noteDisplayKey()
+    }
+
+    /// Publish the display key so manual match saves/publishes against
+    /// the key this view actually reads (synthetic Now Playing key
+    /// included), not just the tracker's possibly stale real id.
+    private func noteDisplayKey() {
+        KaraokeLyricsStore.shared.noteDisplayKey(trackId, staleTrackId: staleTrackIdBeforeNowPlaying)
     }
 
     deinit {
+        KaraokeLyricsStore.shared.clearDisplayKey(ifMatches: trackId)
         pollTimer?.invalidate()
         retryWork?.cancel()
         if let observer { NotificationCenter.default.removeObserver(observer) }
@@ -241,6 +250,7 @@ final class KaraokeLyricsViewModel: ObservableObject {
         // of keeping the previous song's cover.
         apply(stored)
         trackId = newKey
+        noteDisplayKey()
         isLoading = lyrics == nil
         writeDebugLog("[Karaoke] nowplaying follow: key=\(newKey) stored lyrics=\(stored?.lines.count ?? 0) lines, cover source=\(stored?.coverArtURL != nil ? "provider URL" : "now playing artwork")")
         if lyrics == nil {
@@ -341,6 +351,7 @@ final class KaraokeLyricsViewModel: ObservableObject {
                 identityTrackId = playing
                 appliedSerial = serial
                 staleTrackIdBeforeNowPlaying = nil
+                noteDisplayKey()
                 isLoading = false
                 return
             }
@@ -364,6 +375,7 @@ final class KaraokeLyricsViewModel: ObservableObject {
             // loader's same-URL no-op then kept it).
             apply(stored)
             trackId = playing
+            noteDisplayKey()
             establishIdentityIfNeeded()
         } else if let stored, lyrics == nil || serial != appliedSerial {
             // Same track, newer lyrics (manual-match pick or refetch):

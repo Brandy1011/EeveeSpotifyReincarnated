@@ -34,6 +34,15 @@ final class KaraokeLyricsStore {
     /// Counts `set` calls; `written` keeps the count of each track's last one.
     private var serial = 0
     private var written: [String: Int] = [:]
+    /// Key the open custom lyrics view is displaying (real track id, or
+    /// the synthetic "nowplaying:…" key when no real id was reported),
+    /// plus the stale real id it is ignoring in synthetic mode. Manual
+    /// match must save/publish against THIS key: it used to key off the
+    /// tracker alone, so after the Now Playing follow (be474ae) a pick
+    /// published under the real/stale id while the view read only the
+    /// synthetic key — 选择不生效 again.
+    private var displayKey: String?
+    private var displayStaleTrackId: String?
 
     private init() {}
 
@@ -108,6 +117,32 @@ final class KaraokeLyricsStore {
         written = [:]
         lock.unlock()
         notify()
+    }
+
+    func noteDisplayKey(_ key: String?, staleTrackId: String?) {
+        lock.lock()
+        displayKey = key
+        displayStaleTrackId = staleTrackId
+        lock.unlock()
+    }
+
+    func clearDisplayKey(ifMatches key: String?) {
+        lock.lock()
+        if displayKey == key {
+            displayKey = nil
+            displayStaleTrackId = nil
+        }
+        lock.unlock()
+    }
+
+    func currentDisplayKey() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return displayKey
+    }
+
+    func currentDisplayStaleTrackId() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return displayStaleTrackId
     }
 
     func notify() {
