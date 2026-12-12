@@ -10,6 +10,10 @@ final class KaraokeLyricsViewModel: ObservableObject {
     @Published private(set) var layouts: [KaraokeLineLayout] = []
 
     private let onNoLyrics: () -> Void
+    /// The lyrics as fetched (original script). The display copy is
+    /// derived from this, so toggling 繁转简 in the "..." menu can
+    /// re-derive without refetching.
+    private var originalLyrics: KaraokeLyricsDto?
     private var observer: NSObjectProtocol?
     private var retryWork: DispatchWorkItem?
     private var attempts = 0
@@ -31,12 +35,21 @@ final class KaraokeLyricsViewModel: ObservableObject {
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
+    /// Re-derive the display copy after the 繁转简 menu toggle flips.
+    func refreshDisplayCopy() {
+        apply(originalLyrics)
+    }
+
     private func apply(_ lyrics: KaraokeLyricsDto?) {
+        originalLyrics = lyrics
         // Display copy: Traditional lyrics show as Simplified (Brandy:
-        // "歌词繁体自动转换简体"). Converted once here, when the lyrics
-        // load — not per frame — and only this displayed copy changes;
+        // "歌词繁体自动转换简体"), unless the user turned 繁转简 off in
+        // the "..." menu. Converted once here, when the lyrics load —
+        // not per frame — and only this displayed copy changes;
         // matching and the stored/cache copy keep the original text.
-        let display = lyrics?.simplifiedForDisplay
+        let display = UserDefaults.karaokeOptions.simplifyChinese
+            ? lyrics?.simplifiedForDisplay
+            : lyrics
         self.lyrics = display
         let songIsRTL = display?.isRTL ?? false
         layouts = display?.lines.map { line in

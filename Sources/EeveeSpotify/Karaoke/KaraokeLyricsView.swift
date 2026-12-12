@@ -45,7 +45,19 @@ struct KaraokeLyricsView: View {
     /// new track/source.
     @State private var badgeVisible = true
     @ObservedObject var sizeObserver: KaraokeSizeObserver
-    private let options = UserDefaults.karaokeOptions
+    /// Live options, edited from the "..." menu and persisted on change.
+    /// Was a `let` snapshot, so menu/settings changes never reached the
+    /// open view.
+    @State private var options = UserDefaults.karaokeOptions
+    /// Play/pause icon state. Refreshed every second with the header
+    /// and flipped immediately on tap — reading the tracker directly
+    /// in the view body never re-rendered, so the icon stayed "pause"
+    /// after pausing (Brandy).
+    @State private var isPlaying = KaraokeNowPlayingControls.isPlaying
+    /// Heart state: read from Spotify's own heart button when found,
+    /// local toggle otherwise (see KaraokeNowPlayingControls).
+    @State private var isLiked = false
+    @State private var showMenu = false
     /// Refreshes the header title/artist once a second.
     private let headerTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
@@ -110,7 +122,17 @@ struct KaraokeLyricsView: View {
         }
         .onChange(of: model.trackId) { _ in loadCover(); refreshHeader(); showBadgeTemporarily() }
         .onChange(of: model.lyrics?.coverArtURL) { _ in loadCover() }
-        .onReceive(headerTimer) { _ in refreshHeader() }
+        .onReceive(headerTimer) { _ in refreshHeader(); refreshControlStates() }
+        .sheet(isPresented: $showMenu) {
+            KaraokeLyricsMenuView(options: $options)
+        }
+        .onChange(of: options) { newOptions in
+            UserDefaults.karaokeOptions = newOptions
+        }
+        .onChange(of: options.simplifyChinese) { _ in
+            model.refreshDisplayCopy()
+            refreshHeader()
+        }
     }
 
     /// Shows the source badge, then fades it out after ~4 seconds so it
@@ -364,21 +386,31 @@ struct KaraokeLyricsView: View {
             }
             Spacer()
             HStack(spacing: 22) {
-                Button(action: KaraokeNowPlayingControls.togglePlayPause) {
-                    Image(systemName: KaraokeNowPlayingControls.isPlaying ? "pause.fill" : "play.fill")
+                Button(action: {
+                    KaraokeNowPlayingControls.togglePlayPause()
+                    isPlaying.toggle()
+                    // Settle on the tracker's real state shortly after.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { refreshControlStates() }
+                }) {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
                         .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
-                Button(action: KaraokeNowPlayingControls.toggleHeart) {
-                    Image(systemName: "heart.fill")
+                Button(action: {
+                    if KaraokeNowPlayingControls.toggleHeart() {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { refreshControlStates() }
+                    }
+                    isLiked.toggle()
+                }) {
+                    Image(systemName: isLiked ? "heart.fill" : "heart")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
                         .shadow(color: .black.opacity(0.8), radius: 3, x: 0, y: 1)
                         .frame(width: 44, height: 44)
                 }
-                Button(action: KaraokeNowPlayingControls.showMore) {
+                Button(action: { showMenu = true }) {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white)
@@ -494,7 +526,11 @@ struct KaraokeLyricsView: View {
 
     private func lyricsScroll(lyrics: KaraokeLyricsDto, layouts: [KaraokeLineLayout], width: CGFloat, showScrim: Bool = true) -> some View {
         TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { _ in
+            // Global sync offset from the "..." menu: positive shifts
+            // the lyric clock forward (lines light up earlier). Applies
+            // to the active line and every word's progress alike.
             let currentMs = KaraokePlaybackTracker.shared.currentPositionMs()
+                + Int(options.syncOffsetSeconds * 1000)
             KaraokeScrollingLines(
                 lyrics: lyrics,
                 layouts: layouts,
@@ -502,7 +538,9 @@ struct KaraokeLyricsView: View {
                 currentMs: currentMs,
                 activeLineIndex: activeLineIndex(in: lyrics, at: currentMs),
                 contentWidth: width,
-                onTapLine: { startMs in KaraokeNowPlayingControls.seek(toMs: startMs) }
+                onTapLine: { startMs in
+                    KaraokeNowPlayingControls.seek(toMs: startMs - Int(options.syncOffsetSeconds * 1000))
+                }
             )
         }
         .background {
@@ -577,20 +615,29 @@ struct KaraokeLyricsView: View {
     /// for this track (V91TrackMetadataCapture). Never clears a value it
     /// already has, so the row cannot go blank mid-song. Displayed in
     /// Simplified Chinese (Brandy: Traditional auto-converts to Simplified).
+    private func refreshControlStates() {
+        isPlaying = KaraokeNowPlayingControls.isPlaying
+        if let liked = KaraokeNowPlayingControls.heartIsLiked() {
+            isLiked = liked
+        }
+    }
+
     private func refreshHeader() {
+        // Header follows the same 繁转简 menu toggle as the lyrics.
+        let simplify = options.simplifyChinese
         if let info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
             let t = info[MPMediaItemPropertyTitle] as? String
             let a = info[MPMediaItemPropertyArtist] as? String
-            if let t, !t.isEmpty { headerTitle = t.simplifiedChinese }
-            if let a, !a.isEmpty { headerArtist = a.simplifiedChinese }
+            if let t, !t.isEmpty { headerTitle = simplify ? t.simplifiedChinese : t }
+            if let a, !a.isEmpty { headerArtist = simplify ? a.simplifiedChinese : a }
             if headerTitle != nil, headerArtist != nil { return }
         }
         // Captured metadata: exact track match, or no track id known yet
         // (first open before the observer reports one) — the capture is
         // then the only header source and the row must not stay blank.
         if model.trackId == nil || capturedTrackId == model.trackId {
-            if let t = capturedTrackTitle, !t.isEmpty { headerTitle = t.simplifiedChinese }
-            if let a = capturedArtistName, !a.isEmpty { headerArtist = a.simplifiedChinese }
+            if let t = capturedTrackTitle, !t.isEmpty { headerTitle = simplify ? t.simplifiedChinese : t }
+            if let a = capturedArtistName, !a.isEmpty { headerArtist = simplify ? a.simplifiedChinese : a }
         }
     }
 
@@ -646,7 +693,12 @@ private struct KaraokeScrollingLines: View {
                             isActiveLine: index == activeLineIndex,
                             distanceFromActive: distance,
                             availableWidth: max(0, contentWidth - horizontalPadding * 2),
-                            alignment: alignment
+                            alignment: alignment,
+                            fontScale: options.fontScale,
+                            blurIntensity: options.blurIntensity,
+                            translation: options.showTranslation && index < lyrics.lines.count
+                                ? lyrics.lines[index].translation
+                                : nil
                         )
                         .id(index)
                         .padding(.horizontal, horizontalPadding)

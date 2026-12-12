@@ -327,6 +327,23 @@ class MetingLyricsRepository: LyricsRepository {
         return (plainLines.map { LyricsLineDto(content: $0) }, false)
     }
 
+    /// Attaches per-line Chinese translations to a karaoke DTO.
+    /// `timed` entries (startMs, text) match the nearest lyric line
+    /// within 1.5s; lines without a close entry keep nil. Translation
+    /// text comes only from the provider's own field (NetEase tlyric,
+    /// QQ trans, Kugou language) — never fabricated.
+    func attachTranslations(_ timed: [(startMs: Int, text: String)], to karaoke: inout KaraokeLyricsDto) {
+        let usable = timed.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
+        guard !usable.isEmpty else { return }
+        for index in karaoke.lines.indices {
+            let start = karaoke.lines[index].startMs
+            if let best = usable.min(by: { abs($0.startMs - start) < abs($1.startMs - start) }),
+               abs(best.startMs - start) <= 1500 {
+                karaoke.lines[index].translation = best.text.trimmingCharacters(in: .whitespaces)
+            }
+        }
+    }
+
     /// Fetches LRC text from a complete lyrics URL (the Meting `lrc` field).
     /// Some deployments return the lyrics as JSON (`{"lyric": "..."}`), so
     /// that shape is handled too.
@@ -513,6 +530,8 @@ private struct NetEaseDetailResponse: Decodable {
 /// first, then `[lineStart,lineDuration](wordStart,wordDur,0)word...`.
 private struct NetEaseYrcResponse: Decodable {
     var yrc: NetEaseLrc?
+    /// Chinese translation LRC, when the song has one.
+    var tlyric: NetEaseLrc?
 }
 
 /// NetEase Cloud Music lyrics + cover art, DIRECT from the phone
@@ -750,10 +769,20 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
             writeDebugLog("[网易云音乐] No YRC word lyrics for song \(songId) (\(data.count) bytes)")
             throw LyricsError.noSuchSong
         }
-        let (lines, karaoke) = parseYRC(yrc)
-        guard let karaoke, !lines.isEmpty else {
+        let (lines, parsed) = parseYRC(yrc)
+        guard var karaoke = parsed, !lines.isEmpty else {
             writeDebugLog("[网易云音乐] YRC for song \(songId) parsed to no word lines")
             throw LyricsError.noSuchSong
+        }
+        if let tlyric = response.tlyric?.lyric, !tlyric.isEmpty {
+            let (translationLines, _) = parseLRC(tlyric)
+            attachTranslations(
+                translationLines.compactMap { line in
+                    line.offsetMs.map { (startMs: $0, text: line.content) }
+                },
+                to: &karaoke
+            )
+            writeDebugLog("[网易云音乐] tlyric attached for song \(songId) (\(translationLines.count) lines)")
         }
         return (lines, karaoke)
     }
@@ -1219,10 +1248,47 @@ final class KugouLyricsRepository: MetingLyricsRepository {
         lines.sort { ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0) }
         karaokeLines.sort { $0.startMs < $1.startMs }
         guard !lines.isEmpty, !karaokeLines.isEmpty else { return ([], nil) }
+        // [language:<base64 JSON>] carries translation (type 1) and
+        // romanization (type 0) as per-line word arrays. Attach the
+        // translation only when its line count matches exactly —
+        // index alignment on a mismatched count would put wrong
+        // translations under lines.
+        if let translations = Self.krcTranslations(content),
+           translations.count == karaokeLines.count {
+            for index in karaokeLines.indices {
+                let text = translations[index].trimmingCharacters(in: .whitespaces)
+                if !text.isEmpty {
+                    karaokeLines[index].translation = text
+                }
+            }
+        }
         let karaoke = KaraokeLyricsDto(
             lines: karaokeLines, songWriters: [], providerCode: nil, providerName: "酷狗音乐"
         )
         return (lines, karaoke)
+    }
+
+    /// Translation lines from a KRC `[language:]` header: base64 JSON
+    /// `{"content":[{"type":1,"lyricContent":[[word,...],...]}]}`
+    /// (type 1 = translation, type 0 = romanization). Nil when the
+    /// header is absent or shaped differently.
+    private static func krcTranslations(_ content: String) -> [String]? {
+        for rawLine in content.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("[language:") else { continue }
+            let base64 = line.dropFirst("[language:".count).dropLast(line.hasSuffix("]") ? 1 : 0)
+            guard let data = Data(base64Encoded: String(base64)),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let blocks = json["content"] as? [[String: Any]] else {
+                return nil
+            }
+            for block in blocks where (block["type"] as? Int) == 1 {
+                guard let lyricContent = block["lyricContent"] as? [[String]] else { continue }
+                return lyricContent.map { $0.joined() }
+            }
+            return nil
+        }
+        return nil
     }
 
     /// Word-timed KRC for one matched candidate. Throws noSuchSong
@@ -1679,7 +1745,7 @@ final class QQMusicLyricsRepository: LyricsRepository {
     /// payload cannot be decrypted/extracted; transport errors
     /// propagate so download callers can retry instead of caching a
     /// fallback.
-    private func qrcText(songmid: String, deadline: Date?) throws -> String {
+    private func qrcText(songmid: String, deadline: Date?) throws -> (text: String, translation: [(startMs: Int, text: String)]) {
         let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
         let body: [String: Any] = [
             "comm": ["ct": 24, "cv": 4747474],
@@ -1711,7 +1777,27 @@ final class QQMusicLyricsRepository: LyricsRepository {
             writeDebugLog("[QQ音乐] QRC decrypt/extract failed for songmid=\(songmid): crypt=\(crypt.map(String.init) ?? "nil") qrc=\(qrc.map(String.init) ?? "nil") cipherBytes=\(cipher.count), first bytes \(hexPrefix(cipher))")
             throw LyricsError.noSuchSong
         }
-        return text
+        // Chinese translation rides in the same payload's `trans`
+        // field (empty for most Chinese songs). Same encodings as
+        // `lyric` are defended against; an undecodable trans simply
+        // means no translation lines, never a failed fetch.
+        var translation: [(startMs: Int, text: String)] = []
+        if let trans = payload?["trans"] as? String,
+           !trans.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let transText = decodeQrcPayload(trans, crypt: crypt) {
+                translation = parseQRC(transText).lines.compactMap { line in
+                    line.offsetMs.map { (startMs: $0, text: line.content) }
+                }
+            }
+            if translation.isEmpty {
+                let (lrcLines, _) = meting.parseLRC(trans)
+                translation = lrcLines.compactMap { line in
+                    line.offsetMs.map { (startMs: $0, text: line.content) }
+                }
+            }
+            writeDebugLog("[QQ音乐] trans for songmid=\(songmid): chars=\(trans.count) translationLines=\(translation.count)")
+        }
+        return (text, translation)
     }
 
     /// Parses QRC text into line DTOs plus a word-timed karaoke DTO,
@@ -1801,11 +1887,14 @@ final class QQMusicLyricsRepository: LyricsRepository {
         spotifyTrackId: String,
         deadline: Date?
     ) throws -> LyricsDto {
-        let text = try qrcText(songmid: songmid, deadline: deadline)
-        let (lines, karaoke) = parseQRC(text)
-        guard let karaoke, !lines.isEmpty else {
+        let (text, translation) = try qrcText(songmid: songmid, deadline: deadline)
+        let (lines, parsed) = parseQRC(text)
+        guard var karaoke = parsed, !lines.isEmpty else {
             writeDebugLog("[QQ音乐] QRC for '\(title)' / '\(artist)' (songmid=\(songmid)) parsed to no word lines")
             throw LyricsError.noSuchSong
+        }
+        if !translation.isEmpty {
+            meting.attachTranslations(translation, to: &karaoke)
         }
         let cover = coverURL(forAlbumMid: albumMid)
         var karaokeWithCover = karaoke

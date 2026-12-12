@@ -15,12 +15,16 @@ import UIKit
 /// accessibilityIdentifier convention as the play button — the binary's UBI
 /// logger for it is SPTNowPlayingHeartButtonUBILogger, matching
 /// SPTNowPlayingPlayButtonUBILogger ↔ SPTNowPlayingPlayButton. The
-/// identifier itself is inferred from that pairing, not confirmed on-device:
-/// if it isn't found the tap is a silent no-op and a debug line is written.
+/// identifier itself is inferred from that pairing, not confirmed
+/// on-device. The liked state is read back from that button when it is
+/// found (selected state / accessibility value / traits); when it is
+/// not found the view keeps a local toggle state and the tap is a
+/// no-op with a debug line — the log says which path ran, so a phone
+/// log settles whether the identifier is real.
 ///
-/// More: no verified target exists (the binary has no Now Playing "more"
-/// button), so this only writes the main window's button identifiers to
-/// the debug log, so the real one can be wired from a phone log.
+/// More: opens the custom view's own settings sheet (lyric size, blur,
+/// 繁转简， translation, sync offset, manual match) — handled in the
+/// view, not here.
 enum KaraokeNowPlayingControls {
     @objc private protocol NowPlayingPlaybackControl {
         func setPaused(_ paused: Bool)
@@ -47,13 +51,50 @@ enum KaraokeNowPlayingControls {
         }
     }
 
-    static func toggleHeart() {
+    /// The Now Playing heart button, if it exists in the main window.
+    private static var heartButton: UIView? {
+        WindowHelper.shared.window.eeveeFirst(UIView.self, where: { $0.accessibilityIdentifier == "SPTNowPlayingHeartButton" })
+    }
+
+    /// Liked state read from Spotify's own heart button: a UIControl's
+    /// isSelected, an accessibility value, or the selected trait.
+    /// Nil when the button (or any readable state on it) is absent —
+    /// the caller then falls back to its local toggle state.
+    static func heartIsLiked() -> Bool? {
+        guard let button = heartButton else { return nil }
+        if let control = button as? UIControl, control.isSelected {
+            return true
+        }
+        if button.accessibilityTraits.contains(.selected) {
+            return true
+        }
+        if let value = button.accessibilityValue?.lowercased(), !value.isEmpty {
+            if value.contains("liked") || value.contains("已收藏") || value == "1" || value == "true" {
+                return true
+            }
+            if value.contains("not liked") || value.contains("未收藏") || value == "0" || value == "false" {
+                return false
+            }
+        }
+        // Button found but no positive state: treat as not liked only
+        // when it is a control whose isSelected we can trust as false.
+        if button is UIControl {
+            return false
+        }
+        return nil
+    }
+
+    /// Toggles like via Spotify's heart button. Returns true when the
+    /// button was found and tapped.
+    @discardableResult
+    static func toggleHeart() -> Bool {
         PlayerHaptics.impact()
         if tapNowPlayingButton(id: "SPTNowPlayingHeartButton") {
             writeDebugLog("[Karaoke] heart toggled via SPTNowPlayingHeartButton")
-        } else {
-            writeDebugLog("[Karaoke] heart button not found (SPTNowPlayingHeartButton) — no-op")
+            return true
         }
+        writeDebugLog("[Karaoke] heart button not found (SPTNowPlayingHeartButton) — no-op")
+        return false
     }
 
     /// Tap-to-seek: jump playback to an absolute timestamp (a lyric line's
@@ -89,6 +130,7 @@ enum KaraokeNowPlayingControls {
         writeDebugLog("[Karaoke] seek to \(ms)ms (delta \(deltaSec)s)")
     }
 
+    /// Kept for diagnostics: dumps window button identifiers to the log.
     static func showMore() {
         PlayerHaptics.impact()
         // No verified "more" target: log the main window's button

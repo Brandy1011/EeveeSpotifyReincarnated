@@ -17,17 +17,34 @@ struct KaraokeOptions: Codable, Hashable {
     var blurIntensity: Double = 1.5
     /// Word glow strength multiplier; 0 turns the glow off.
     var glowIntensity: Double = 1.0
+    /// Lyric font size multiplier (custom view "..." menu).
+    var fontScale: Double = 1.0
+    /// Traditional → Simplified for display in the custom view.
+    /// Matching always converts; this only affects what is shown.
+    var simplifyChinese: Bool = true
+    /// Show the Chinese translation under the active line when the
+    /// provider supplied one (NetEase tlyric / QQ trans / Kugou
+    /// language). No data, no line — never fabricated.
+    var showTranslation: Bool = true
+    /// Global lyric sync offset in seconds; positive = lyrics light
+    /// up earlier. Applied to word and line timing in the custom view.
+    var syncOffsetSeconds: Double = 0
 
-    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, glowIntensity: Double = 1.0) {
+    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, glowIntensity: Double = 1.0, fontScale: Double = 1.0, simplifyChinese: Bool = true, showTranslation: Bool = true, syncOffsetSeconds: Double = 0) {
         self.textAlignment = textAlignment
         self.reversedDirection = reversedDirection
         self.enabled = enabled
         self.blurIntensity = blurIntensity
         self.glowIntensity = glowIntensity
+        self.fontScale = fontScale
+        self.simplifyChinese = simplifyChinese
+        self.showTranslation = showTranslation
+        self.syncOffsetSeconds = syncOffsetSeconds
     }
 
     private enum CodingKeys: String, CodingKey {
         case textAlignment, reversedDirection, enabled, blurIntensity, glowIntensity
+        case fontScale, simplifyChinese, showTranslation, syncOffsetSeconds
     }
 
     // Settings saved before these fields existed must keep decoding.
@@ -38,5 +55,9 @@ struct KaraokeOptions: Codable, Hashable {
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         blurIntensity = try container.decodeIfPresent(Double.self, forKey: .blurIntensity) ?? 1.5
         glowIntensity = try container.decodeIfPresent(Double.self, forKey: .glowIntensity) ?? 1.0
+        fontScale = try container.decodeIfPresent(Double.self, forKey: .fontScale) ?? 1.0
+        simplifyChinese = try container.decodeIfPresent(Bool.self, forKey: .simplifyChinese) ?? true
+        showTranslation = try container.decodeIfPresent(Bool.self, forKey: .showTranslation) ?? true
+        syncOffsetSeconds = try container.decodeIfPresent(Double.self, forKey: .syncOffsetSeconds) ?? 0
     }
 }

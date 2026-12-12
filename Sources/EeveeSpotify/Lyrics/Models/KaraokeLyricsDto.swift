@@ -33,6 +33,10 @@ struct KaraokeLineDto: Codable {
     var syllables: [KaraokeSyllableDto]
     var startMs: Int
     var endMs: Int
+    /// Chinese translation of this line when the provider supplied one
+    /// (NetEase tlyric / QQ trans / Kugou KRC language). Optional so
+    /// lyrics saved before this field existed still decode.
+    var translation: String? = nil
 
     var plainText: String { syllables.plainText }
 
@@ -141,6 +145,7 @@ struct KaraokeLyricsDto: Codable {
                 ns.text = s.text.simplifiedChinese
                 return ns
             }
+            if let t = l.translation { l.translation = t.simplifiedChinese }
             return l
         }
         if let p = copy.providerName { copy.providerName = p.simplifiedChinese }

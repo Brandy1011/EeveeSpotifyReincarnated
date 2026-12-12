@@ -26,10 +26,18 @@ struct KaraokeLineView: View {
     let distanceFromActive: Int
     let availableWidth: CGFloat
     let alignment: HorizontalAlignment
+    /// User lyric-size multiplier from the "..." menu (1 = default).
+    var fontScale: Double = 1.0
+    /// User blur setting from the "..." menu, passed in so slider
+    /// changes re-render live instead of reading UserDefaults here.
+    var blurIntensity: Double = 1.5
+    /// Chinese translation of this line, shown as a small line under
+    /// the active line only (nil / menu toggle off = not shown).
+    var translation: String? = nil
 
     /// LyricsNow: the current line is much larger and bold (~38pt) than the
-    /// rest (~28pt).
-    private var fontSize: CGFloat { isActiveLine ? 38 : 28 }
+    /// rest (~28pt), scaled by the user's lyric-size setting.
+    private var fontSize: CGFloat { (isActiveLine ? 38 : 28) * CGFloat(fontScale) }
 
     private var lineOpacity: Double {
         if isActiveLine { return 1.0 }
@@ -40,7 +48,7 @@ struct KaraokeLineView: View {
     private var blurRadius: CGFloat {
         if isActiveLine { return 0 }
         // The user's blur setting as the base, +2 per line away, capped.
-        return min(9, CGFloat(UserDefaults.karaokeOptions.blurIntensity) + CGFloat(distanceFromActive) * 2.0)
+        return min(9, CGFloat(blurIntensity) + CGFloat(distanceFromActive) * 2.0)
     }
 
     /// CJK lines wrap between characters with no inter-character gap
@@ -50,6 +58,20 @@ struct KaraokeLineView: View {
     }
 
     var body: some View {
+        VStack(alignment: alignment, spacing: 6) {
+            lineBody
+            if isActiveLine, let translation, !translation.isEmpty {
+                Text(translation)
+                    .font(.system(size: max(13, fontSize * 0.45), weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+                    .shadow(color: .black.opacity(0.6), radius: 2, x: 0, y: 1)
+                    .multilineTextAlignment(alignment == .center ? .center : (alignment == .trailing ? .trailing : .leading))
+                    .frame(width: availableWidth, alignment: Alignment(horizontal: alignment, vertical: .center))
+            }
+        }
+    }
+
+    private var lineBody: some View {
         // maxWidth is the authoritative wrap width: the flow layout must
         // wrap at availableWidth even when SwiftUI's proposal arrives as
         // nil/infinite (ScrollView measurement), otherwise long lines stay

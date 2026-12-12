@@ -64,6 +64,37 @@ struct EeveeLyricsSettingsView: View {
                     }
                     Slider(value: $karaokeOptions.glowIntensity, in: 0...2, step: 0.1)
                 }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("karaoke_font_size".localized)
+                        Spacer()
+                        Text(String(format: "%.0f%%", karaokeOptions.fontScale * 100))
+                            .foregroundColor(.gray)
+                    }
+                    Slider(value: $karaokeOptions.fontScale, in: 0.7...1.4, step: 0.05)
+                }
+
+                Toggle(
+                    "karaoke_simplify_chinese".localized,
+                    isOn: $karaokeOptions.simplifyChinese
+                )
+
+                Toggle(
+                    "karaoke_show_translation".localized,
+                    isOn: $karaokeOptions.showTranslation
+                )
+
+                HStack {
+                    Text("karaoke_sync_offset".localized)
+                    Spacer()
+                    Text(karaokeOptions.syncOffsetSeconds == 0
+                        ? "0.0s"
+                        : String(format: "%+.1fs", karaokeOptions.syncOffsetSeconds))
+                        .foregroundColor(.gray)
+                    Stepper("", value: $karaokeOptions.syncOffsetSeconds, in: -5...5, step: 0.1)
+                        .labelsHidden()
+                }
             }
         } header: {
             Text("karaoke_section".localized)
