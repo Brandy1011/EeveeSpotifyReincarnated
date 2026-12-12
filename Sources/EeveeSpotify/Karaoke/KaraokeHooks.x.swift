@@ -394,12 +394,33 @@ final class KaraokePlayerSweep {
         }
         var accepted: [(view: UIView, score: Int, penalties: String)] = []
         for cluster in clusters {
-            if cluster.count >= 3 {
+            // Device log 2026-12-12 (redesign-89): the plain-cover
+            // preview is itself a vertical pager of 100pt-tall
+            // LyricsLabelsView cells (y 443/543/643/643, 392 wide,
+            // 2 labels) — the visible one sits at y 543 under the
+            // cover. Rejecting the whole stack left accepted=[]
+            // and the single line flat white. Lyrics-card rows
+            // are 33.7pt tall (368 wide), so a stack of 80–120pt
+            // containers is the preview pager, not the card:
+            // accept it and let tick() claim the one cell whose
+            // label shows the current line. Short-row stacks
+            // (the card) are still rejected as a group.
+            let isPreviewPager = cluster.count >= 3 && cluster.allSatisfy {
+                (80...120).contains($0.view.bounds.height)
+            }
+            if cluster.count >= 3 && !isPreviewPager {
                 for candidate in cluster {
                     rejected.append((candidate.view, "stacked-list(\(cluster.count))"))
                 }
             } else {
-                accepted.append(contentsOf: cluster)
+                accepted.append(contentsOf: cluster.map { candidate in
+                    isPreviewPager
+                        ? (candidate.view, candidate.score,
+                           candidate.penalties.isEmpty
+                               ? "preview-pager"
+                               : candidate.penalties + "+preview-pager")
+                        : candidate
+                })
             }
         }
         // A lone candidate still needs to look more like a
@@ -471,9 +492,20 @@ final class KaraokePlayerSweep {
         }
         var score = 0
         var penalties: [String] = []
-        if view.bounds.height > 64 {
+        // Height is the preview's signature, not a defect: the
+        // real plain-cover preview container is 100pt tall
+        // (device log 2026-12-12), while lyrics-card rows are
+        // 33.7pt. Penalising height>64 pushed the preview to
+        // score 7 (height+lower-half+cell-ancestor) and it was
+        // rejected; penalise short card-like rows instead, and
+        // only truly tall containers.
+        if view.bounds.height > 120 {
             score += 2
             penalties.append("height=\(Int(view.bounds.height))")
+        }
+        if view.bounds.height < 50 {
+            score += 3
+            penalties.append("short-row=\(Int(view.bounds.height))")
         }
         if maxFont > 27 {
             score += 2
@@ -733,9 +765,26 @@ final class KaraokePlayerSweep {
             return view.window != nil && !view.isHidden && view.alpha > 0.01
         }
         let canvasViews = visible.filter { !$0.discovered }
+        // The preview pager holds several 100pt cells (previous /
+        // current / next line, some under the cover): claim the
+        // cell whose label already shows the current line, not
+        // merely the topmost. Score breaks ties (preview ~5 vs
+        // short card row 6+), then topmost.
+        func textMatchRank(_ entry: WeakView) -> Int {
+            guard let view = entry.view else { return 2 }
+            let texts = labels(in: view).map {
+                ($0.text ?? "").simplifiedChinese
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            if texts.contains(targetText) { return 0 }
+            if texts.contains(where: { ourLineTexts.contains($0) }) { return 1 }
+            return 2
+        }
         let discoveredViews = visible.filter { $0.discovered }.sorted {
-            ($0.score, $0.view?.convert($0.view?.bounds ?? .zero, to: nil).minY ?? 0)
-                < ($1.score, $1.view?.convert($1.view?.bounds ?? .zero, to: nil).minY ?? 0)
+            (textMatchRank($0), $0.score,
+             $0.view?.convert($0.view?.bounds ?? .zero, to: nil).minY ?? 0)
+                < (textMatchRank($1), $1.score,
+                   $1.view?.convert($1.view?.bounds ?? .zero, to: nil).minY ?? 0)
         }
         let activeViews = canvasViews.isEmpty
             ? Array(discoveredViews.prefix(1)) : canvasViews
