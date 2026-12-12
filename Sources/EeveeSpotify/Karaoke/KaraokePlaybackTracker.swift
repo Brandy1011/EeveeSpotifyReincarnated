@@ -163,6 +163,27 @@ final class KaraokePlaybackTracker {
         }
     }
 
+    /// The custom lyrics view polls the stateful player directly once a
+    /// second (see KaraokeLyricsViewModel.sync): the observer callback
+    /// alone can miss a track change while the full-screen view is up,
+    /// leaving observedTrackId on the previous song — the header (read
+    /// from MPNowPlayingInfoCenter on its own timer) showed the new
+    /// title while cover and lyrics stayed on the old track (Brandy
+    /// 2026-12-12, redesign-93: 落了白 title, 牡丹亭 cover/lyrics).
+    /// A polled id is the player's own current track, so it replaces
+    /// the observed id outright and notifies like a state change.
+    func notePolledPlayingTrackId(_ trackId: String) {
+        guard !trackId.isEmpty else { return }
+        queue.async {
+            guard self.observedTrackId != trackId || self.lastTrackId != trackId else { return }
+            writeDebugLog("[Karaoke] tracker track corrected by poll: \(self.observedTrackId ?? "nil") -> \(trackId)")
+            self.observedTrackId = trackId
+            self.lastTrackId = trackId
+            KaraokeLyricsStore.shared.notify()
+            publishSavedLyrics(trackId: trackId)
+        }
+    }
+
     /// Estimated current playback position in milliseconds, interpolated
     /// between actual state-change callbacks the same way SponsorBlockSkipper
     /// does — needed because callbacks don't fire every frame, but the

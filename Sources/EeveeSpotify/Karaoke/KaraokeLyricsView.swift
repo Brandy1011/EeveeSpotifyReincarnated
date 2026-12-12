@@ -853,7 +853,7 @@ struct KaraokeLyricsView: View {
     }
 
     private func loadCover() {
-        coverLoader.load(urlString: model.lyrics?.coverArtURL)
+        coverLoader.load(urlString: model.lyrics?.coverArtURL, trackId: model.trackId)
     }
 }
 

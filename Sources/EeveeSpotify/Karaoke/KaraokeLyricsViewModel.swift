@@ -84,18 +84,34 @@ final class KaraokeLyricsViewModel: ObservableObject {
     }
 
     private func sync() {
-        guard let playing = KaraokePlaybackTracker.shared.currentTrackId() else { return }
+        // Ask the player itself first: the tracker only learns about a
+        // track change from the observer callback, and a missed callback
+        // left it (and this view's cover/lyrics) on the previous song
+        // while the header — refreshed from MPNowPlayingInfoCenter —
+        // already showed the new title. statefulPlayer.currentTrack()
+        // is the same live source the lyrics fetch trusts for metadata.
+        let polled = statefulPlayer?.currentTrack()?.trackIdentifier
+        if let polled, !polled.isEmpty {
+            KaraokePlaybackTracker.shared.notePolledPlayingTrackId(polled)
+        }
+        guard let playing = (polled?.isEmpty == false ? polled : nil)
+            ?? KaraokePlaybackTracker.shared.currentTrackId() else { return }
 
         let stored = KaraokeLyricsStore.shared.lyrics(forTrackId: playing)
         let serial = KaraokeLyricsStore.shared.writtenSerial(forTrackId: playing)
         if playing != trackId {
-            writeDebugLog("[Karaoke] custom view track change \(trackId ?? "nil") -> \(playing) (stored lyrics: \(stored?.lines.count ?? 0) lines, serial \(serial))")
+            writeDebugLog("[Karaoke] custom view track change \(trackId ?? "nil") -> \(playing) (stored lyrics: \(stored?.lines.count ?? 0) lines, serial \(serial), cover: \(stored?.coverArtURL ?? "nil"))")
             retryWork?.cancel()
             retryWork = nil
             attempts = 0
-            trackId = playing
             appliedSerial = serial
+            // Lyrics first, trackId last: the view's onChange(trackId)
+            // reloads the cover from model.lyrics, so publishing the id
+            // before the lyrics could pair the new track with the old
+            // song's cover URL for a frame (or longer if the cover
+            // loader's same-URL no-op then kept it).
             apply(stored)
+            trackId = playing
         } else if let stored, lyrics == nil || serial != appliedSerial {
             // Same track, newer lyrics (manual-match pick or refetch):
             // swap them in now instead of waiting for the next song.

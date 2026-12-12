@@ -23,22 +23,32 @@ final class KaraokeCoverArtCache {
 final class KaraokeCoverArtLoader: ObservableObject {
     @Published private(set) var image: UIImage?
     private var currentURLString: String?
+    /// Track the current image/load belongs to. The load key is
+    /// (trackId, url): with the URL alone, a track change whose new
+    /// lyrics (and cover URL) hadn't arrived yet called load(nil)
+    /// while currentURLString was already nil, hit the same-URL
+    /// no-op, and kept the previous song's cover on screen.
+    private var currentTrackId: String?
     private var task: URLSessionDataTask?
 
     /// Starts (or reuses) the load for `urlString`. Safe to call on every
     /// track/lyrics change: a repeated call for the same URL is a no-op
     /// once the image is loaded, and a failed download is retried on the
     /// next call instead of being stuck on the placeholder.
-    func load(urlString: String?) {
+    func load(urlString: String?, trackId: String? = nil) {
         let trimmed = urlString?.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = (trimmed?.isEmpty == false) ? trimmed : nil
-        if url == currentURLString, image != nil { return }
+        if url == currentURLString, trackId == currentTrackId, image != nil { return }
+        if trackId != currentTrackId {
+            writeDebugLog("[Karaoke] cover reload for track \(trackId ?? "nil") (url: \(url ?? "nil"))")
+        }
         currentURLString = url
+        currentTrackId = trackId
         task?.cancel()
         task = nil
         guard let url else {
             image = nil
-            loadFromLocator(for: nil)
+            loadFromLocator(for: nil, trackId: trackId)
             return
         }
         if let cached = KaraokeCoverArtCache.shared.image(for: url) {
@@ -47,33 +57,33 @@ final class KaraokeCoverArtLoader: ObservableObject {
         }
         image = nil
         guard let nsURL = URL(string: url) else {
-            loadFromLocator(for: url)
+            loadFromLocator(for: url, trackId: trackId)
             return
         }
         task = URLSession.shared.dataTask(with: nsURL) { [weak self] data, _, _ in
             guard let self else { return }
             guard let data, let downloaded = UIImage(data: data),
                   (downloaded.cgImage?.width ?? 0) > 1 else {
-                self.loadFromLocator(for: url)
+                self.loadFromLocator(for: url, trackId: trackId)
                 return
             }
             KaraokeCoverArtCache.shared.set(downloaded, for: url)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.currentURLString == url else { return }
+                guard let self, self.currentURLString == url, self.currentTrackId == trackId else { return }
                 self.image = downloaded
             }
         }
         task?.resume()
     }
 
-    private func loadFromLocator(for urlString: String?) {
+    private func loadFromLocator(for urlString: String?, trackId: String? = nil) {
         // AlbumArtLocator reads MPNowPlayingInfoCenter on the main thread
         // itself when called off-main; the image assignment below must
         // still land on main, and a stale result (a newer URL has since
         // been requested) must not overwrite the new download.
         let located = AlbumArtLocator.currentAlbumArt()
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.currentURLString == urlString else { return }
+            guard let self, self.currentURLString == urlString, self.currentTrackId == trackId else { return }
             if let located {
                 self.image = located
             } else {
