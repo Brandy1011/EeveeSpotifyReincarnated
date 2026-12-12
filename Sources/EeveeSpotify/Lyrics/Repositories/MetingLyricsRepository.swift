@@ -112,9 +112,16 @@ class MetingLyricsRepository: LyricsRepository {
         return data
     }
 
-    /// Synchronous POST with a JSON body, for QQ's musicu search API.
-    func postJSON(to url: URL, body: [String: Any]) throws -> Data {
+    /// Synchronous POST with a JSON body, for QQ's musicu API. An
+    /// optional stage deadline clamps the request timeout to the
+    /// remaining budget (nil for downloads/manual fetches).
+    func postJSON(to url: URL, body: [String: Any], deadline: Date? = nil) throws -> Data {
         var request = URLRequest(url: url)
+        if let deadline {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw LyricsError.noSuchSong }
+            request.timeoutInterval = remaining
+        }
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
@@ -1109,7 +1116,8 @@ final class KugouLyricsRepository: MetingLyricsRepository {
     /// 2-byte zlib header and 4-byte Adler tail are stripped when the
     /// header looks like zlib (CM=8); the unstripped stream is tried
     /// as a fallback in case the payload is raw already.
-    private static func inflateZlib(_ data: Data) -> Data? {
+    /// Internal (not private): QrcDecrypt reuses it for QRC payloads.
+    static func inflateZlib(_ data: Data) -> Data? {
         var payloads: [Data] = []
         if data.count > 6, data[0] & 0x0F == 8 {
             payloads.append(data.subdata(in: 2..<(data.count - 4)))
@@ -1418,17 +1426,23 @@ private struct QQDirectSearchSong: Decodable {
     var list: [QQSong]
 }
 
-/// QQ Music lyrics + cover art. This is the DEFAULT lyrics provider.
+/// QQ Music lyrics + cover art. Second in the fixed word-first chain
+/// (Qishui -> QQ -> NetEase -> Kugou).
 ///
 /// Search and lyrics go DIRECTLY to QQ from the phone: search via QQ's
-/// H5 endpoint (`shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp`), lyrics
-/// via `c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg`. The cover
-/// is QQ's album image (`y.gtimg.cn`). No middleman server.
+/// H5 endpoint (`shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp`), word
+/// timing via the musicu `GetPlayLyricInfo` endpoint, whose QRC payload
+/// is hex ciphertext decrypted locally by `QrcDecrypt` (QQ's
+/// non-standard 3DES; no login, no signature). The cover is QQ's album
+/// image (`y.gtimg.cn`). No middleman server.
 ///
-/// If QQ Music has no match for a track (or the server is unreachable),
-/// the provider falls back to NetEase Cloud Music for that track, so
-/// Chinese lyrics still load. `providerCredit` always names the platform
-/// that actually supplied the lyrics.
+/// Word-first rule (Brandy 2026-12-12, 四个逐字): a QQ hit only counts
+/// with real QRC word timing. No match / no QRC / decrypt failure falls
+/// through to NetEase YRC (carrying Qishui's stashed line fallback);
+/// QQ line-only LRC never counts as a hit in the automatic chain. The
+/// manual match still falls back to LRC — explicit user choice wins.
+/// `providerCredit` always names the platform that actually supplied
+/// the lyrics.
 final class QQMusicLyricsRepository: LyricsRepository {
     static let shared = QQMusicLyricsRepository()
 
@@ -1442,10 +1456,17 @@ final class QQMusicLyricsRepository: LyricsRepository {
         "Referer": "https://y.qq.com/",
     ]
 
+    /// Playback budget for the whole QQ stage (search forms + QRC
+    /// fetch). The chain's total budget is 12 s and Qishui already
+    /// spent part of it; NetEase/Kugou still need their turn, so QQ
+    /// gets ~4 s. Downloads and manual fetches are not capped,
+    /// mirroring the Qishui/Kugou stages.
+    private static let playbackBudget: TimeInterval = 4
+
     /// Search QQ directly (`shc.y.qq.com` H5 search, t=0) from the phone.
     /// No Seoul middleman: QQ is a Chinese service and the phone is in
     /// China, so this connects directly where Seoul could not be reached.
-    private func searchSongs(_ keyword: String) throws -> [QQSong] {
+    private func searchSongs(_ keyword: String, deadline: Date? = nil) throws -> [QQSong] {
         var components = URLComponents(string: "https://shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp")!
         components.queryItems = [
             URLQueryItem(name: "_", value: String(Int(Date().timeIntervalSince1970 * 1000))),
@@ -1474,7 +1495,7 @@ final class QQMusicLyricsRepository: LyricsRepository {
             throw LyricsError.decodingError
         }
 
-        let data = try meting.fetchData(from: url, headers: Self.qqHeaders)
+        let data = try meting.fetchData(from: url, headers: Self.qqHeaders, deadline: deadline)
         do {
             let response = try JSONDecoder().decode(QQDirectSearchResponse.self, from: data)
             return response.data.song.list
@@ -1517,6 +1538,291 @@ final class QQMusicLyricsRepository: LyricsRepository {
             throw LyricsError.noSuchSong
         }
         return lyric
+    }
+
+    /// Integer field from a loosely-typed JSON object (NSNumber,
+    /// numeric string or Bool), nil when absent/unparseable.
+    private func intField(_ object: [String: Any]?, _ key: String) -> Int? {
+        guard let value = object?[key] else { return nil }
+        if let number = value as? NSNumber { return number.intValue }
+        if let string = value as? String { return Int(string) }
+        return nil
+    }
+
+    private func hexPrefix(_ bytes: [UInt8]) -> String {
+        bytes.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+    }
+
+    /// True when text already looks like QRC (XML wrapper or a timed
+    /// word line), as opposed to hex/base64 ciphertext.
+    private func looksLikeQrcText(_ text: String) -> Bool {
+        if text.contains("LyricContent") || text.contains("<QrcInfos") {
+            return true
+        }
+        return text.range(
+            of: #"\[\d+,\d+\][^\n]*\(\d+,\d+\)"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    /// XML entity unescaping for the LyricContent attribute value.
+    /// `&amp;` is replaced last so `&amp;lt;` stays literal `&lt;`.
+    private func unescapeXmlEntities(_ text: String) -> String {
+        var result = text
+        if let regex = try? NSRegularExpression(pattern: #"&#(x[0-9A-Fa-f]+|\d+);"#) {
+            let nsResult = result as NSString
+            let matches = regex.matches(
+                in: result,
+                range: NSRange(location: 0, length: nsResult.length)
+            )
+            for match in matches.reversed() {
+                let token = nsResult.substring(with: match.range(at: 1))
+                let value: UInt32?
+                if token.hasPrefix("x") {
+                    value = UInt32(token.dropFirst(), radix: 16)
+                } else {
+                    value = UInt32(token)
+                }
+                guard let value, let scalar = UnicodeScalar(value) else { continue }
+                result = (result as NSString).replacingCharacters(
+                    in: match.range,
+                    with: String(scalar)
+                )
+            }
+        }
+        return result
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    /// Extracts the QRC text from decrypted XML: `Lyric_1`'s
+    /// `LyricContent` attribute first (entity-unescaped), then any
+    /// LyricContent attribute, then a CDATA payload, then bare QRC
+    /// text. Nil when none of those is present.
+    private func extractQrcText(_ text: String) -> String? {
+        let patterns = [
+            #"<Lyric_1\b[^>]*\bLyricContent="([^"]*)""#,
+            #"\bLyricContent="([^"]*)""#,
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let nsText = text as NSString
+            guard let match = regex.firstMatch(
+                in: text,
+                range: NSRange(location: 0, length: nsText.length)
+            ) else { continue }
+            let content = unescapeXmlEntities(nsText.substring(with: match.range(at: 1)))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !content.isEmpty { return content }
+        }
+        if let regex = try? NSRegularExpression(
+            pattern: #"<!\[CDATA\[(.*?)\]\]>"#,
+            options: [.dotMatchesLineSeparators]
+        ) {
+            let nsText = text as NSString
+            if let match = regex.firstMatch(
+                in: text,
+                range: NSRange(location: 0, length: nsText.length)
+            ) {
+                let content = nsText.substring(with: match.range(at: 1))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if looksLikeQrcText(content) { return content }
+            }
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return looksLikeQrcText(trimmed) ? trimmed : nil
+    }
+
+    /// Decodes a musicu `lyric` payload into QRC text. crypt=1 is hex
+    /// ciphertext for `QrcDecrypt`; crypt=0 is defended against in
+    /// every shape seen in the wild (plain XML/QRC, base64 text,
+    /// base64 zlib, or hex despite the flag). Nil when nothing yields
+    /// QRC text.
+    private func decodeQrcPayload(_ lyric: String, crypt: Int?) -> String? {
+        let trimmed = lyric.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if looksLikeQrcText(trimmed) {
+            return extractQrcText(trimmed)
+        }
+        if crypt != 0, let decrypted = QrcDecrypt.decryptHex(trimmed) {
+            return extractQrcText(decrypted)
+        }
+        // Hex despite crypt=0 (flag lying / absent): try decrypt
+        // before base64, whose alphabet also accepts hex strings.
+        if let cipher = QrcDecrypt.hexDecode(trimmed), cipher.count % 8 == 0,
+           let decrypted = QrcDecrypt.decrypt(cipher) {
+            return extractQrcText(decrypted)
+        }
+        if let data = Data(base64Encoded: trimmed), !data.isEmpty {
+            if let text = String(data: data, encoding: .utf8),
+               looksLikeQrcText(text) {
+                return extractQrcText(text)
+            }
+            if let inflated = KugouLyricsRepository.inflateZlib(data),
+               let text = String(data: inflated, encoding: .utf8) {
+                return extractQrcText(text)
+            }
+            if let decrypted = QrcDecrypt.decrypt([UInt8](data)) {
+                return extractQrcText(decrypted)
+            }
+        }
+        return nil
+    }
+
+    /// QRC text for a QQ songmid via musicu GetPlayLyricInfo
+    /// (crypt=1, qrc=1; no login, no signature — verified 2026-12-12).
+    /// Throws noSuchSong when QQ has no QRC for the song or the
+    /// payload cannot be decrypted/extracted; transport errors
+    /// propagate so download callers can retry instead of caching a
+    /// fallback.
+    private func qrcText(songmid: String, deadline: Date?) throws -> String {
+        let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
+        let body: [String: Any] = [
+            "comm": ["ct": 24, "cv": 4747474],
+            "req_0": [
+                "module": "music.musichallSong.PlayLyricInfo",
+                "method": "GetPlayLyricInfo",
+                "param": [
+                    "crypt": 1,
+                    "qrc": 1,
+                    "type": 1,
+                    "songMid": songmid,
+                ] as [String: Any],
+            ] as [String: Any],
+        ]
+        let data = try meting.postJSON(to: url, body: body, deadline: deadline)
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let req = json?["req_0"] as? [String: Any]
+        let payload = req?["data"] as? [String: Any]
+        let crypt = intField(payload, "crypt") ?? intField(req, "crypt")
+        let qrc = intField(payload, "qrc") ?? intField(req, "qrc")
+        guard let lyric = payload?["lyric"] as? String,
+              !lyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            writeDebugLog("[QQ音乐] QRC response for songmid=\(songmid): crypt=\(crypt.map(String.init) ?? "nil") qrc=\(qrc.map(String.init) ?? "nil") bytes=\(data.count), no lyric payload")
+            throw LyricsError.noSuchSong
+        }
+        writeDebugLog("[QQ音乐] QRC response for songmid=\(songmid): crypt=\(crypt.map(String.init) ?? "nil") qrc=\(qrc.map(String.init) ?? "nil") lyricChars=\(lyric.count)")
+        guard let text = decodeQrcPayload(lyric, crypt: crypt) else {
+            let cipher = QrcDecrypt.hexDecode(lyric) ?? Array(lyric.utf8)
+            writeDebugLog("[QQ音乐] QRC decrypt/extract failed for songmid=\(songmid): crypt=\(crypt.map(String.init) ?? "nil") qrc=\(qrc.map(String.init) ?? "nil") cipherBytes=\(cipher.count), first bytes \(hexPrefix(cipher))")
+            throw LyricsError.noSuchSong
+        }
+        return text
+    }
+
+    /// Parses QRC text into line DTOs plus a word-timed karaoke DTO,
+    /// mirroring NetEase parseYRC. QRC lines are
+    /// `[lineStart,lineDuration]word(wordStart,wordDuration)...` with
+    /// ABSOLUTE word ms. Word timing is REAL — never averaged from a
+    /// line duration.
+    private func parseQRC(_ content: String) -> (lines: [LyricsLineDto], karaoke: KaraokeLyricsDto?) {
+        let linePattern = #"\[(\d+),(\d+)\]"#
+        let wordPattern = #"(.*?)\((\d+),(\d+)\)"#
+        guard let lineRegex = try? NSRegularExpression(pattern: linePattern),
+              let wordRegex = try? NSRegularExpression(pattern: wordPattern) else {
+            return ([], nil)
+        }
+
+        var lines: [LyricsLineDto] = []
+        var karaokeLines: [KaraokeLineDto] = []
+
+        for rawLine in content.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("[") else { continue }
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+            guard let lineMatch = lineRegex.firstMatch(in: line, range: fullRange),
+                  lineMatch.range.location == 0 else { continue }
+            let lineStart = Int(nsLine.substring(with: lineMatch.range(at: 1))) ?? 0
+            let lineDuration = Int(nsLine.substring(with: lineMatch.range(at: 2))) ?? 0
+
+            var syllables: [KaraokeSyllableDto] = []
+            for match in wordRegex.matches(in: line, range: fullRange) {
+                // The lazy text group also swallows the line tag on
+                // the first match; word text starts after it.
+                let textRange = match.range(at: 1)
+                let textStart = max(textRange.location, lineMatch.range.length)
+                guard textStart < textRange.location + textRange.length else { continue }
+                let text = nsLine.substring(with: NSRange(
+                    location: textStart,
+                    length: textRange.location + textRange.length - textStart
+                ))
+                guard !text.isEmpty else { continue }
+                let start = Int(nsLine.substring(with: match.range(at: 2))) ?? lineStart
+                let duration = Int(nsLine.substring(with: match.range(at: 3))) ?? 0
+                syllables.append(KaraokeSyllableDto(
+                    text: text,
+                    startMs: start,
+                    endMs: max(start + duration, start + 1),
+                    // A trailing space ends the word; otherwise glue
+                    // to the next syllable (Chinese lines have no
+                    // spaces), same rule as parseYRC/parseKRC.
+                    isPartOfWord: !text.hasSuffix(" ")
+                ))
+            }
+            guard !syllables.isEmpty else { continue }
+            if var last = syllables.last {
+                last.isPartOfWord = false
+                syllables[syllables.count - 1] = last
+            }
+
+            let lineText = syllables.map(\.text).joined()
+                .trimmingCharacters(in: .whitespaces)
+            guard !lineText.isEmpty else { continue }
+            lines.append(LyricsLineDto(content: lineText.lyricsNoteIfEmpty, offsetMs: lineStart))
+            karaokeLines.append(KaraokeLineDto(
+                syllables: syllables,
+                startMs: lineStart,
+                endMs: max(lineStart + lineDuration, syllables.map(\.endMs).max() ?? lineStart)
+            ))
+        }
+
+        lines.sort { ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0) }
+        karaokeLines.sort { $0.startMs < $1.startMs }
+        guard !lines.isEmpty, !karaokeLines.isEmpty else { return ([], nil) }
+        let karaoke = KaraokeLyricsDto(
+            lines: karaokeLines, songWriters: [], providerCode: nil, providerName: "QQ音乐"
+        )
+        return (lines, karaoke)
+    }
+
+    /// Word-timed QRC lyrics for one QQ song. Publishes the karaoke
+    /// DTO for the custom view, cover carried from the album mid.
+    /// Throws noSuchSong when the song has no usable QRC.
+    private func wordLyrics(
+        songmid: String,
+        title: String,
+        artist: String,
+        albumMid: String,
+        spotifyTrackId: String,
+        deadline: Date?
+    ) throws -> LyricsDto {
+        let text = try qrcText(songmid: songmid, deadline: deadline)
+        let (lines, karaoke) = parseQRC(text)
+        guard let karaoke, !lines.isEmpty else {
+            writeDebugLog("[QQ音乐] QRC for '\(title)' / '\(artist)' (songmid=\(songmid)) parsed to no word lines")
+            throw LyricsError.noSuchSong
+        }
+        let cover = coverURL(forAlbumMid: albumMid)
+        var karaokeWithCover = karaoke
+        if karaokeWithCover.coverArtURL == nil {
+            karaokeWithCover.coverArtURL = cover
+        }
+        if !spotifyTrackId.isEmpty {
+            KaraokeLyricsStore.shared.set(trackId: spotifyTrackId, lyrics: karaokeWithCover)
+        }
+        writeDebugLog("[QQ音乐] QRC word lyrics for '\(title)' / '\(artist)' (\(lines.count) lines)")
+        return LyricsDto(
+            lines: lines,
+            timeSynced: true,
+            romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+            providerCredit: "QQ音乐",
+            coverArtURL: cover
+        )
     }
 
     /// Best match for the requested track. BOTH title and artist must
@@ -1564,9 +1870,28 @@ final class QQMusicLyricsRepository: LyricsRepository {
         return "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg"
     }
 
-    /// Lyrics for a known QQ songmid (used by the manual match override).
-    /// Fetches the LRC via the Seoul QQ API directly, no search.
-    func lyricsForSongmid(_ songmid: String) throws -> LyricsDto {
+    /// Lyrics for a known QQ songmid (used by the manual match
+    /// override). QRC word timing first, published for the custom
+    /// view; LRC only when the user-picked song has no usable QRC
+    /// (manual choice wins, mirroring NetEase lyricsForTrackId). The
+    /// stored override carries no album mid, so the cover is nil here
+    /// unless a caller passes one.
+    func lyricsForSongmid(
+        _ songmid: String,
+        spotifyTrackId: String = "",
+        albumMid: String = ""
+    ) throws -> LyricsDto {
+        if let dto = try? wordLyrics(
+            songmid: songmid,
+            title: songmid,
+            artist: "",
+            albumMid: albumMid,
+            spotifyTrackId: spotifyTrackId,
+            deadline: nil
+        ) {
+            return dto
+        }
+        writeDebugLog("[QQ音乐] Manual match songmid=\(songmid) has no usable QRC, falling back to LRC")
         let (lines, timeSynced) = meting.parseLRC(try directQQLyricsText(songmid: songmid))
         guard !lines.isEmpty else {
             throw LyricsError.noSuchSong
@@ -1576,12 +1901,14 @@ final class QQMusicLyricsRepository: LyricsRepository {
             timeSynced: timeSynced,
             romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
             providerCredit: "QQ音乐",
-            coverArtURL: nil
+            coverArtURL: coverURL(forAlbumMid: albumMid)
         )
     }
 
-    /// Search candidates for the manual match UI. Meting LRC is
-    /// line-timed only, so hasWordTiming is false here.
+    /// Search candidates for the manual match UI. QQ serves QRC word
+    /// timing for most songs, so candidates sort with the word-timed
+    /// group; the manual fetch falls back to LRC when a chosen song
+    /// turns out to have no QRC.
     func searchCandidates(keyword: String) throws -> [ManualMatchCandidate] {
         let songs = try searchSongs(keyword)
         return songs.map { song in
@@ -1590,12 +1917,18 @@ final class QQMusicLyricsRepository: LyricsRepository {
                 providerTrackId: song.songmid,
                 title: song.name,
                 artist: song.singer,
-                hasWordTiming: false
+                hasWordTiming: true
             )
         }
     }
 
-    private func qqLyrics(_ query: LyricsSearchQuery) throws -> LyricsDto {
+    /// Automatic-chain QQ stage: search + title/artist match, then
+    /// QRC word timing for the matched song. Throws noSuchSong on no
+    /// match / no QRC / decrypt failure / stage budget exceeded, so
+    /// the caller falls through to NetEase; transport errors during
+    /// downloads propagate (retry later instead of caching a
+    /// fallback), mirroring the NetEase/Kugou stages.
+    private func qqWordLyrics(_ query: LyricsSearchQuery, deadline: Date?) throws -> LyricsDto {
         let strippedTitle = query.title.strippedTrackTitle
 
         let keywords = [
@@ -1604,27 +1937,36 @@ final class QQMusicLyricsRepository: LyricsRepository {
             query.primaryArtist,
         ]
 
+        var seenKeywords = Set<String>()
         for keyword in keywords {
-            guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-
-            var songs: [QQSong]
-            do {
-                songs = try searchSongs(keyword)
-            } catch {
-                if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
-                writeDebugLog("[QQ音乐] Direct search failed for '\(keyword)': \(error)")
+            let keyword = keyword.trimmingCharacters(in: .whitespaces)
+            guard !keyword.isEmpty, seenKeywords.insert(keyword).inserted else { continue }
+            if let deadline, deadline.timeIntervalSinceNow <= 0 {
+                writeDebugLog("[QQ音乐] playback budget \(Self.playbackBudget)s exceeded before search '\(keyword)'; falling through to 网易云音乐 YRC")
                 throw LyricsError.noSuchSong
             }
 
+            var songs: [QQSong]
+            do {
+                songs = try searchSongs(keyword, deadline: deadline)
+            } catch {
+                if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
+                writeDebugLog("[QQ音乐] Direct search failed for '\(keyword)': \(error)")
+                continue
+            }
+
             // QQ's search sometimes answers with an empty list and
-            // recovers a moment later. Retry once before moving on.
-            if songs.isEmpty {
+            // recovers a moment later. Retry once before moving on,
+            // when the stage budget still allows it.
+            if songs.isEmpty,
+               deadline == nil || deadline!.timeIntervalSinceNow > 1.5 {
                 Thread.sleep(forTimeInterval: 0.8)
                 do {
-                    songs = try searchSongs(keyword)
+                    songs = try searchSongs(keyword, deadline: deadline)
                 } catch {
                     if LyricsDownloadHTTP.isDownloading, !(error is DecodingError) { throw error }
-                    throw LyricsError.noSuchSong
+                    writeDebugLog("[QQ音乐] Direct search retry failed for '\(keyword)': \(error)")
+                    continue
                 }
             }
 
@@ -1632,17 +1974,20 @@ final class QQMusicLyricsRepository: LyricsRepository {
                 continue
             }
 
-            let (lines, timeSynced) = meting.parseLRC(try directQQLyricsText(songmid: song.songmid))
-            guard !lines.isEmpty else {
+            if let deadline, deadline.timeIntervalSinceNow <= 0 {
+                writeDebugLog("[QQ音乐] playback budget \(Self.playbackBudget)s exceeded before QRC fetch for '\(song.name)'; falling through to 网易云音乐 YRC")
                 throw LyricsError.noSuchSong
             }
-
-            return LyricsDto(
-                lines: lines,
-                timeSynced: timeSynced,
-                romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
-                providerCredit: "QQ音乐",
-                coverArtURL: coverURL(forAlbumMid: song.albumMid)
+            // A matched song with no usable QRC ends the QQ stage:
+            // QQ line-only lyrics do not count as a hit, NetEase YRC
+            // is next (word-first rule).
+            return try wordLyrics(
+                songmid: song.songmid,
+                title: song.name,
+                artist: song.singer,
+                albumMid: song.albumMid,
+                spotifyTrackId: query.spotifyTrackId,
+                deadline: deadline
             )
         }
 
@@ -1650,26 +1995,27 @@ final class QQMusicLyricsRepository: LyricsRepository {
     }
 
     func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
-        // Word-first rule (Brandy 2026-12-11): 汽水/QQ/网易云优先逐字歌词，
-        // 酷狗兜底. QQ's reachable lyric endpoint
-        // (fcg_query_lyric_new) returns line-timed LRC only, even with
-        // qrc=1. The musicu GetPlayLyricInfo endpoint does return QRC,
-        // but as encrypted hex; the standard 3DES key
-        // ("!@#)(*$%123ZXC!@!@#)(NHL") does NOT decrypt it (verified
-        // from the VM 2026-12-11 — garbage, no zlib header), and QQ's
-        // real QRC cipher is a modified DES that is not verified here.
-        // Shipping unverified decryption is worse than skipping, and a
-        // QQ line-only result must not count as a hit, so QQ keeps its
-        // chain position but passes to NetEase YRC until QRC is cracked.
-        // Manual QQ matches still fetch LRC (explicit user choice).
-        writeDebugLog("[QQ音乐] QQ word timing (QRC) not cracked; line-only QQ does not count as a hit, falling through to 网易云音乐 YRC")
-        return try neteaseFallback.getLyrics(query, options: options)
+        try getLyrics(query, options: options, lineFallback: nil)
     }
 
-    /// Same pass-through, carrying Qishui's stashed line-only fallback
-    /// so NetEase can serve it ahead of Kugou when no word timing hits.
+    /// QQ QRC word timing wins outright at chain position two. No
+    /// match / no QRC / decrypt failure / budget exceeded falls
+    /// through to NetEase YRC, carrying Qishui's stashed line-only
+    /// fallback untouched so it can still serve ahead of Kugou line
+    /// lyrics when no provider has word timing.
     func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions, lineFallback: LyricsDto?) throws -> LyricsDto {
-        writeDebugLog("[QQ音乐] QQ word timing (QRC) not cracked; line-only QQ does not count as a hit, falling through to 网易云音乐 YRC")
-        return try neteaseFallback.getLyrics(query, options: options, lineFallback: lineFallback)
+        let deadline = LyricsDownloadHTTP.isDownloading
+            ? nil
+            : Date().addingTimeInterval(Self.playbackBudget)
+        do {
+            return try qqWordLyrics(query, deadline: deadline)
+        } catch {
+            if LyricsDownloadHTTP.isDownloading,
+               !(error is LyricsError), !(error is DecodingError) {
+                throw error
+            }
+            writeDebugLog("[QQ音乐] No QQ QRC word lyrics for '\(query.title)' / '\(query.primaryArtist)' (\(error)), falling through to 网易云音乐 YRC")
+            return try neteaseFallback.getLyrics(query, options: options, lineFallback: lineFallback)
+        }
     }
 }

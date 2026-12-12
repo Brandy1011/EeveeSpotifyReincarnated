@@ -415,7 +415,7 @@ struct KaraokeLyricsView: View {
     /// Landscape scrim: HORIZONTAL — fades in from the cover's feathered
     /// right edge so the column blends out of the cover, then holds.
     /// The old shared vertical scrim darkened the column top-to-bottom
-    /// and left the cover/column seam hard (Brandy: 横屏歌词左边过渡不自然）.
+    /// and left the cover/column seam hard (Brandy: 横屏歌词左边过渡不自然).
     private var landscapeLyricsScrim: LinearGradient {
         LinearGradient(
             stops: [

@@ -73,7 +73,9 @@ final class ManualLyricsOverrideStore {
                 override.providerTrackId, spotifyTrackId: spotifyTrackId
             )
         case .qqmusic:
-            return try QQMusicLyricsRepository.shared.lyricsForSongmid(override.providerTrackId)
+            return try QQMusicLyricsRepository.shared.lyricsForSongmid(
+                override.providerTrackId, spotifyTrackId: spotifyTrackId
+            )
         case .netease:
             return try NetEaseLyricsRepository.shared.lyricsForTrackId(
                 override.providerTrackId, spotifyTrackId: spotifyTrackId
