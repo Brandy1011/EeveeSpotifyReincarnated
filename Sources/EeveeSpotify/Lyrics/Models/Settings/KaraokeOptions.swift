@@ -16,8 +16,14 @@ struct KaraokeOptions: Codable, Hashable {
     var enabled = true
     /// Non-active lyric line text blur strength ("..." menu 歌词模糊）.
     /// Radius scales with distance from the active line, so every
-    /// slider step is visible on every inactive line.
-    var blurIntensity: Double = 1.5
+    /// slider step is visible on every inactive line. Default lowered
+    /// 1.5 -> 0.7 (Brandy 2026-12-12: 1.5 read too blurry).
+    var blurIntensity: Double = 0.7
+    /// One-time migration marker for the blur default change above:
+    /// saved options still carrying the old 1.5 default are moved to
+    /// 0.7 on first decode. Without the marker, a user deliberately
+    /// re-setting 1.5 would be migrated again on every launch.
+    var blurDefaultMigrated: Bool = true
     /// Opacity of the lines adjacent to the active line ("..." menu
     /// 非当前行透明度）; further lines fade by a fixed ratio per line.
     var inactiveOpacity: Double = 0.5
@@ -39,11 +45,12 @@ struct KaraokeOptions: Codable, Hashable {
     /// up earlier. Applied to word and line timing in the custom view.
     var syncOffsetSeconds: Double = 0
 
-    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, backgroundBlurRadius: Double = 90, glowIntensity: Double = 1.0, fontScale: Double = 1.0, simplifyChinese: Bool = true, showTranslation: Bool = true, syncOffsetSeconds: Double = 0, inactiveOpacity: Double = 0.5) {
+    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 0.7, backgroundBlurRadius: Double = 90, glowIntensity: Double = 1.0, fontScale: Double = 1.0, simplifyChinese: Bool = true, showTranslation: Bool = true, syncOffsetSeconds: Double = 0, inactiveOpacity: Double = 0.5, blurDefaultMigrated: Bool = true) {
         self.textAlignment = textAlignment
         self.reversedDirection = reversedDirection
         self.enabled = enabled
         self.blurIntensity = blurIntensity
+        self.blurDefaultMigrated = blurDefaultMigrated
         self.backgroundBlurRadius = backgroundBlurRadius
         self.glowIntensity = glowIntensity
         self.fontScale = fontScale
@@ -55,7 +62,7 @@ struct KaraokeOptions: Codable, Hashable {
 
     private enum CodingKeys: String, CodingKey {
         case textAlignment, reversedDirection, enabled, blurIntensity, backgroundBlurRadius, glowIntensity
-        case fontScale, simplifyChinese, showTranslation, syncOffsetSeconds, inactiveOpacity
+        case fontScale, simplifyChinese, showTranslation, syncOffsetSeconds, inactiveOpacity, blurDefaultMigrated
     }
 
     // Settings saved before these fields existed must keep decoding.
@@ -64,7 +71,20 @@ struct KaraokeOptions: Codable, Hashable {
         textAlignment = try container.decodeIfPresent(KaraokeTextAlignment.self, forKey: .textAlignment) ?? .center
         reversedDirection = try container.decodeIfPresent(Bool.self, forKey: .reversedDirection) ?? false
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-        blurIntensity = try container.decodeIfPresent(Double.self, forKey: .blurIntensity) ?? 1.5
+        blurIntensity = try container.decodeIfPresent(Double.self, forKey: .blurIntensity) ?? 0.7
+        // One-time migration: options saved before the default dropped
+        // to 0.7 still carry the old 1.5 default; move exactly that
+        // value (small tolerance for slider step arithmetic). A user
+        // who deliberately set 1.5 is moved once too — indistinguishable
+        // from the untouched default — but the marker then persists, so
+        // re-setting 1.5 afterwards sticks.
+        blurDefaultMigrated = try container.decodeIfPresent(Bool.self, forKey: .blurDefaultMigrated) ?? false
+        if !blurDefaultMigrated {
+            if abs(blurIntensity - 1.5) < 0.001 {
+                blurIntensity = 0.7
+            }
+            blurDefaultMigrated = true
+        }
         backgroundBlurRadius = try container.decodeIfPresent(Double.self, forKey: .backgroundBlurRadius) ?? 90
         glowIntensity = try container.decodeIfPresent(Double.self, forKey: .glowIntensity) ?? 1.0
         fontScale = try container.decodeIfPresent(Double.self, forKey: .fontScale) ?? 1.0

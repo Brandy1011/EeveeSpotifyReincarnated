@@ -30,7 +30,7 @@ struct KaraokeLineView: View {
     var fontScale: Double = 1.0
     /// User lyric-blur setting from the "..." menu, passed in so slider
     /// changes re-render live instead of reading UserDefaults here.
-    var blurIntensity: Double = 1.5
+    var blurIntensity: Double = 0.7
     /// User inactive-line opacity setting (adjacent line value).
     var inactiveOpacity: Double = 0.5
     /// Chinese translation of this line, shown as a small line under
