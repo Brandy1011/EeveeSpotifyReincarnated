@@ -223,21 +223,53 @@ enum KaraokeNowPlayingControls {
         return likedState(of: button)
     }
 
+    /// Drops the cached Like button so the next lookup re-searches.
+    /// Called on track change and when a post-tap read-back disagrees
+    /// with the optimistic icon: Spotify may swap the button instance
+    /// (per track or on state change), and a stale cached instance
+    /// keeps reporting its old state forever, which pinned the header
+    /// icon to one glyph.
+    static func invalidateHeartButtonCache() {
+        cachedHeartButton = nil
+        cachedHeartMatchInfo = "cached"
+    }
+
+    /// Raw read-back values for the debug log, so a phone log shows
+    /// exactly which signal (isSelected / selected trait / label /
+    /// value) produced the liked state — or that none of them move
+    /// when the button is tapped.
+    static func heartStateDescription() -> String {
+        guard let button = findHeartButton() else { return "no matched button" }
+        let isSelected = (button as? UIControl).map { "\($0.isSelected)" } ?? "n/a"
+        let value = button.accessibilityValue ?? "-"
+        return "\(describe(button)) isSelected=\(isSelected) value=\(value) likedState=\(String(describing: likedState(of: button))) match=(\(cachedHeartMatchInfo))"
+    }
+
     private static func likedState(of button: UIView) -> Bool? {
+        // Strong label wording first: "Added"/"Remove from Liked Songs"
+        // vs "Add to Liked Songs" is unambiguous, while isSelected / the
+        // selected trait can be sticky on Spotify's button (the icon
+        // never changed glyph even though taps registered). Weak wording
+        // ("Like"/"Add") stays below isSelected: a static "Like" label
+        // with a toggling isSelected is the other common pattern, and
+        // reading it as not-liked would pin the icon empty.
+        // Add-wording before liked-wording: "Add to Liked Songs"
+        // contains "liked" but means NOT liked yet.
+        let label = (button.accessibilityLabel ?? "").lowercased()
+        if label.contains("remove from liked") || label == "unlike" || label == "added"
+            || label.contains("已点赞") || label.contains("已添加") || label.contains("取消喜欢") {
+            return true
+        }
+        if label.contains("add to liked") || label.contains("未点赞") {
+            return false
+        }
         if let control = button as? UIControl, control.isSelected {
             return true
         }
         if button.accessibilityTraits.contains(.selected) {
             return true
         }
-        // Add-wording first: "Add to Liked Songs" contains "liked" but
-        // means NOT liked yet.
-        let label = (button.accessibilityLabel ?? "").lowercased()
-        if label.contains("remove from liked") || label == "unlike" || label == "added"
-            || label.contains("已点赞") || label.contains("已添加") || label.contains("取消喜欢") {
-            return true
-        }
-        if label.contains("add to liked") || label == "like" || label == "add"
+        if label == "like" || label == "add"
             || label.contains("点赞") && !label.contains("已点赞")
             || label == "添加" || label.contains("喜欢") && !label.contains("取消") {
             return false

@@ -64,6 +64,15 @@ struct KaraokeLyricsView: View {
     /// Heart state: read from Spotify's own Like button when found,
     /// local toggle otherwise (see KaraokeNowPlayingControls).
     @State private var isLiked = false
+    /// Optimistic target after a heart tap, held briefly like the
+    /// play/pause target: the read-back from Spotify's Like button can
+    /// lag the tap (or read a stale cached button instance whose state
+    /// never updates), and the 0.6s/1s refresh overriding the optimistic
+    /// flip with that stale value made the icon look unchanged on
+    /// like/unlike (Brandy: 图标没有实心空心变化). Cleared once the
+    /// read-back agrees or the hold expires.
+    @State private var pendingHeartTarget: Bool?
+    @State private var pendingHeartUntil: Date = .distantPast
     @State private var showMenu = false
     /// Refreshes the header title/artist once a second.
     private let headerTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
@@ -120,14 +129,23 @@ struct KaraokeLyricsView: View {
         // (Brandy #39: 横屏竖屏都溢出屏幕).
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
-        .onAppear { loadCover(); refreshHeader(); showBadgeTemporarily() }
+        .onAppear { loadCover(); refreshHeader(); refreshControlStates(); showBadgeTemporarily() }
         .onReceive(coverLoader.$image) { image in
             // Edge-alignment evidence for the debug log: exact screen
             // size, safe insets, and cover aspect the layout used.
             let img = image.map { "\(Int($0.size.width))x\(Int($0.size.height))" } ?? "none"
             writeDebugLog("[Karaoke] layout screen=\(Int(screenWidth))x\(Int(screenHeight)) insets t=\(Int(safeInsets.top)) l=\(Int(safeInsets.left)) b=\(Int(safeInsets.bottom)) r=\(Int(safeInsets.right)) cover=\(img) landscape=\(isLandscape)")
         }
-        .onChange(of: model.trackId) { _ in loadCover(); refreshHeader(); showBadgeTemporarily() }
+        .onChange(of: model.trackId) { _ in
+            loadCover(); refreshHeader(); showBadgeTemporarily()
+            // New track: drop any optimistic heart hold and the cached
+            // Like button (Spotify may swap the instance per track, and
+            // a stale cached one keeps reporting the old track's state),
+            // then read the real liked state for this track.
+            pendingHeartTarget = nil
+            KaraokeNowPlayingControls.invalidateHeartButtonCache()
+            refreshControlStates()
+        }
         .onChange(of: model.lyrics?.coverArtURL) { _ in loadCover() }
         .onReceive(headerTimer) { _ in refreshHeader(); refreshControlStates() }
         .sheet(isPresented: $showMenu) {
@@ -428,12 +446,22 @@ struct KaraokeLyricsView: View {
                 }
                 Button(action: {
                     // Flip optimistically only when Spotify's Like button
-                    // was actually tapped; the refresh then reads the real
-                    // liked state back from that button. A no-match tap
-                    // (dumped to the log) must not fake a liked state.
+                    // was actually tapped, and hold that flip briefly:
+                    // the read-back can lag the tap (or come from a stale
+                    // cached button), and letting the 0.6s/1s refresh
+                    // override the flip with the pre-tap value made the
+                    // icon look unchanged. A no-match tap (dumped to the
+                    // log) must not fake a liked state.
+                    let before = isLiked
                     if KaraokeNowPlayingControls.toggleHeart() {
                         isLiked.toggle()
+                        pendingHeartTarget = isLiked
+                        pendingHeartUntil = Date().addingTimeInterval(2.5)
+                        writeDebugLog("[Karaoke] heart icon \(before ? "heart.fill" : "heart") -> \(isLiked ? "heart.fill (liked)" : "heart (not liked)") on tap; readback raw: \(KaraokeNowPlayingControls.heartStateDescription())")
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { refreshControlStates() }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { refreshControlStates() }
+                    } else {
+                        writeDebugLog("[Karaoke] heart tap no-op, icon stays \(before ? "heart.fill" : "heart")")
                     }
                 }) {
                     Image(systemName: isLiked ? "heart.fill" : "heart")
@@ -688,9 +716,43 @@ struct KaraokeLyricsView: View {
                 writeDebugLog("[Karaoke] play icon -> \(trackerPlaying ? "pause.fill (playing)" : "play.fill (paused)") from trackerPlaying=\(trackerPlaying)")
             }
         }
-        if let liked = KaraokeNowPlayingControls.heartIsLiked(), liked != isLiked {
+        refreshHeartState()
+    }
+
+    /// Heart icon state, mirroring the play/pause optimistic hold: within
+    /// the hold after a tap, a disagreeing read-back does not flip the
+    /// icon back (it is logged with its raw values instead, and the
+    /// cached button is dropped and re-searched once in case Spotify
+    /// swapped the instance and the cache is reporting a stale state).
+    /// Outside the hold the read-back wins, so opening the view, track
+    /// changes and likes made elsewhere still sync the icon.
+    private func refreshHeartState() {
+        let readback = KaraokeNowPlayingControls.heartIsLiked()
+        if let target = pendingHeartTarget, Date() < pendingHeartUntil {
+            if readback == target {
+                pendingHeartTarget = nil
+                if isLiked != target { isLiked = target }
+                writeDebugLog("[Karaoke] heart icon settled -> \(target ? "heart.fill (liked)" : "heart (not liked)"); readback raw: \(KaraokeNowPlayingControls.heartStateDescription())")
+                return
+            }
+            // Disagreement during the hold: maybe the cached button is a
+            // stale instance. Drop it and re-read from a fresh match.
+            KaraokeNowPlayingControls.invalidateHeartButtonCache()
+            let fresh = KaraokeNowPlayingControls.heartIsLiked()
+            if fresh == target {
+                pendingHeartTarget = nil
+                if isLiked != target { isLiked = target }
+                writeDebugLog("[Karaoke] heart icon settled -> \(target ? "heart.fill (liked)" : "heart (not liked)") after re-search; readback raw: \(KaraokeNowPlayingControls.heartStateDescription())")
+                return
+            }
+            if isLiked != target { isLiked = target }
+            writeDebugLog("[Karaoke] heart icon held at \(target ? "heart.fill (liked)" : "heart (not liked)"); readback=\(String(describing: fresh)) disagrees (recent tap); readback raw: \(KaraokeNowPlayingControls.heartStateDescription())")
+            return
+        }
+        pendingHeartTarget = nil
+        if let liked = readback, liked != isLiked {
             isLiked = liked
-            writeDebugLog("[Karaoke] heart icon -> \(liked ? "heart.fill (liked)" : "heart (not liked)") from Spotify Like button")
+            writeDebugLog("[Karaoke] heart icon -> \(liked ? "heart.fill (liked)" : "heart (not liked)") from Spotify Like button; readback raw: \(KaraokeNowPlayingControls.heartStateDescription())")
         }
     }
 
