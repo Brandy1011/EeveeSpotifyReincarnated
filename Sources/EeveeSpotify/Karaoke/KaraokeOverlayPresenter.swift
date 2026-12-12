@@ -48,6 +48,12 @@ final class KaraokeOverlayPresenter {
         let glass = KaraokeGlass.isEnabled
         hosting.modalPresentationStyle = glass ? .overFullScreen : .fullScreen
         hosting.view.backgroundColor = glass ? .clear : .black
+        // Landscape layout overscans one bottom safe-area inset past
+        // the layout height so the background/cover reach the screen's
+        // bottom edge (black strip otherwise, Brandy 横屏下边没铺满);
+        // if the hosting view's own bounds are what stops short, its
+        // clipping must not cut that overscan off.
+        hosting.view.clipsToBounds = false
 
         isPresented = true
         host.present(hosting, animated: true)

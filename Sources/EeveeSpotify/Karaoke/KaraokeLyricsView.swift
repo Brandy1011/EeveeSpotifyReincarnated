@@ -109,9 +109,21 @@ struct KaraokeLyricsView: View {
             // the Liquid Glass background used to replace it entirely on
             // iOS 26+ (glass over the underlying player), which is why #35
             // showed a muddy brown wash instead of the blurred cover.
+            // Landscape overscan: on-device the root layout ends one
+            // bottom safe-area inset short of the screen's bottom edge
+            // (black strip under cover AND lyrics column, Brandy
+            // 2026-12-12 横屏下边没铺满), even with ignoresSafeArea on
+            // the root — the fixed frame + clipped() here also clipped
+            // the background view's own safe-area expansion. Extend the
+            // landscape background one bottom inset past the layout
+            // height and ignore the safe area on this layer itself, so
+            // the blurred cover always reaches the bottom edge; any
+            // true overshoot is cropped by the window and invisible in
+            // a blurred backdrop. Portrait keeps the exact screen size.
             KaraokeBackgroundView(coverLoader: coverLoader, isLandscape: isLandscape, blurRadius: options.backgroundBlurRadius)
-                .frame(width: screenWidth, height: screenHeight)
+                .frame(width: screenWidth, height: screenHeight + (isLandscape ? safeInsets.bottom : 0))
                 .clipped()
+                .ignoresSafeArea(.all)
             if let lyrics = model.lyrics {
                 if isLandscape {
                     landscapeContent(lyrics: lyrics, layouts: model.layouts)
@@ -127,7 +139,7 @@ struct KaraokeLyricsView: View {
         // the root by the safe area while the layout is sized to the
         // full screen, so content overflows in BOTH orientations
         // (Brandy #39: 横屏竖屏都溢出屏幕).
-        .ignoresSafeArea()
+        .ignoresSafeArea(.all)
         .preferredColorScheme(.dark)
         .onAppear { loadCover(); refreshHeader(); refreshControlStates(); showBadgeTemporarily() }
         .onReceive(coverLoader.$image) { image in
@@ -135,6 +147,12 @@ struct KaraokeLyricsView: View {
             // size, safe insets, and cover aspect the layout used.
             let img = image.map { "\(Int($0.size.width))x\(Int($0.size.height))" } ?? "none"
             writeDebugLog("[Karaoke] layout screen=\(Int(screenWidth))x\(Int(screenHeight)) insets t=\(Int(safeInsets.top)) l=\(Int(safeInsets.left)) b=\(Int(safeInsets.bottom)) r=\(Int(safeInsets.right)) cover=\(img) landscape=\(isLandscape)")
+        }
+        .onChange(of: sizeObserver.size) { _ in
+            // Rotation evidence: the cover-image log above only fires
+            // when a cover loads, so a landscape layout never reached
+            // the log (横屏底部黑条排查时无横屏 layout 记录).
+            writeDebugLog("[Karaoke] layout resize screen=\(Int(screenWidth))x\(Int(screenHeight)) insets t=\(Int(safeInsets.top)) l=\(Int(safeInsets.left)) b=\(Int(safeInsets.bottom)) r=\(Int(safeInsets.right)) landscape=\(isLandscape)")
         }
         .onChange(of: model.trackId) { _ in
             loadCover(); refreshHeader(); showBadgeTemporarily()
@@ -232,7 +250,15 @@ struct KaraokeLyricsView: View {
         // (width would leave < 240pt for lyrics) scales down further,
         // keeping the whole image visible.
         let coverTopGap: CGFloat = 12
-        var coverHeight = max(0, screenHeight - coverTopGap)
+        // Full-bleed height: one bottom safe-area inset past the
+        // layout height, matching the background overscan — the root
+        // layout stops that inset short of the bottom edge in
+        // landscape (black strip under the cover and the lyrics
+        // column, Brandy 横屏下边没铺满), so cover and column scrim
+        // extend through it to sit flush with the screen's bottom.
+        // The lyrics text itself keeps its safe-area padding below.
+        let fullHeight = screenHeight + safeInsets.bottom
+        var coverHeight = max(0, fullHeight - coverTopGap)
         var coverWidth = coverHeight / coverAspect
         let maxCoverWidth = max(0, screenWidth - 240)
         if coverWidth > maxCoverWidth {
@@ -242,7 +268,7 @@ struct KaraokeLyricsView: View {
         let columnWidth = max(0, screenWidth - coverWidth)
         return HStack(alignment: .top, spacing: 0) {
             landscapeCoverView(width: coverWidth, height: coverHeight)
-                .frame(width: coverWidth, height: screenHeight, alignment: .bottomLeading)
+                .frame(width: coverWidth, height: fullHeight, alignment: .bottomLeading)
             // The right column is a full-height panel: its scrim
             // background fills the column edge-to-edge (top/bottom/
             // right flush). Safe-area insets pad only the TEXT inside
@@ -266,10 +292,15 @@ struct KaraokeLyricsView: View {
                     }
             }
             .padding(.trailing, safeInsets.right)
-            .frame(width: columnWidth, height: screenHeight, alignment: .top)
+            // Lyrics text keeps the bottom safe area: the column
+            // frame/scrim extend to fullHeight (flush with the
+            // screen's bottom edge), but the scroll area and badge
+            // stop one bottom inset above it, where they sat before.
+            .padding(.bottom, safeInsets.bottom)
+            .frame(width: columnWidth, height: fullHeight, alignment: .top)
             .background(landscapeLyricsScrim)
         }
-        .frame(width: screenWidth, height: screenHeight, alignment: .topLeading)
+        .frame(width: screenWidth, height: fullHeight, alignment: .topLeading)
     }
 
     /// The cover image itself — the ONLY part portrait and landscape
