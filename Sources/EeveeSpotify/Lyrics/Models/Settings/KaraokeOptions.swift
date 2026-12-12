@@ -44,12 +44,12 @@ struct KaraokeOptions: Codable, Hashable {
     /// Global lyric sync offset in seconds; positive = lyrics light
     /// up earlier. Applied to word and line timing in the custom view.
     var syncOffsetSeconds: Double = 0
-    /// Word-by-word overlay on Spotify's native Now Playing lyric
-    /// line (the single line above the title). Off falls back to
-    /// the previous stepwise white/grey sweep on the native label.
-    var nativeLineKaraoke: Bool = true
+    /// Legacy: word-by-word overlay on the native single line was
+    /// removed 2026-12-12 (native line is line-by-line; word-by-word
+    /// lives in the custom view). Kept only so saved options decode.
+    var nativeLineKaraoke: Bool = false
 
-    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 0.7, backgroundBlurRadius: Double = 90, glowIntensity: Double = 1.0, fontScale: Double = 1.0, simplifyChinese: Bool = true, showTranslation: Bool = true, syncOffsetSeconds: Double = 0, inactiveOpacity: Double = 0.5, blurDefaultMigrated: Bool = true, nativeLineKaraoke: Bool = true) {
+    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 0.7, backgroundBlurRadius: Double = 90, glowIntensity: Double = 1.0, fontScale: Double = 1.0, simplifyChinese: Bool = true, showTranslation: Bool = true, syncOffsetSeconds: Double = 0, inactiveOpacity: Double = 0.5, blurDefaultMigrated: Bool = true, nativeLineKaraoke: Bool = false) {
         self.textAlignment = textAlignment
         self.reversedDirection = reversedDirection
         self.enabled = enabled
@@ -97,6 +97,6 @@ struct KaraokeOptions: Codable, Hashable {
         showTranslation = try container.decodeIfPresent(Bool.self, forKey: .showTranslation) ?? true
         syncOffsetSeconds = try container.decodeIfPresent(Double.self, forKey: .syncOffsetSeconds) ?? 0
         inactiveOpacity = try container.decodeIfPresent(Double.self, forKey: .inactiveOpacity) ?? 0.5
-        nativeLineKaraoke = try container.decodeIfPresent(Bool.self, forKey: .nativeLineKaraoke) ?? true
+        nativeLineKaraoke = try container.decodeIfPresent(Bool.self, forKey: .nativeLineKaraoke) ?? false
     }
 }

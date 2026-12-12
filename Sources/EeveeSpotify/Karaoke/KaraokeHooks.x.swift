@@ -237,24 +237,6 @@ final class KaraokePlayerSweep {
     private var lastDiscovery: CFTimeInterval = 0
     private var lastDiscoveryLog = ""
     private var lastClaimModeLog = ""
-    // Fill-mode latch (Brandy 2026-12-12: 原生单行时而逐字时而逐行).
-    // The overlay used to be gated per LINE (syllables > 1), so a
-    // word-timed song tore the overlay down and repainted flat
-    // white on every one-syllable line (short exclamation, ♪, a
-    // line the source merged whole), then remounted on the next —
-    // alternating 逐字 / 整行白 within one song. The mode is now
-    // decided per TRACK: once a track shows real word timing the
-    // overlay stays for the whole track (one-syllable lines render
-    // through it too, filling as one unit); a line-only track
-    // stays line-only. A republished DTO may upgrade line ->
-    // overlay mid-track, never downgrade.
-    private var overlayLatchedTrackId: String?
-    // Transient overlay mount failure (label width collapses or
-    // superview vanishes for a tick during pager layout/reuse)
-    // must not tear a mounted overlay down to the stepwise sweep
-    // and remount next tick. Keep the mounted overlay through a
-    // short grace window; only a sustained failure falls back.
-    private var overlayFailSince: [ObjectIdentifier: CFTimeInterval] = [:]
     // Lyrics-gap grace: a same-track re-fetch can settle-remove
     // the DTO for a moment before republishing; restoring the
     // native line and remounting around that gap flickers.
@@ -281,14 +263,6 @@ final class KaraokePlayerSweep {
         var trackId: String
         var appliedText: String
         var appliedSungCount: Int
-        // Word-by-word overlay (KaraokeNativeLineView hosted over
-        // the label, label alpha-hidden). Stored as UIViewController
-        // because the hosted SwiftUI view is iOS 15+ while this
-        // sweep is not availability-gated. overlayKey identifies
-        // the root view currently installed, so the 0.1s timer only
-        // swaps it when line/track/geometry actually changes.
-        var overlayController: UIViewController?
-        var overlayKey: String = ""
         var originalAlpha: CGFloat = 1
     }
     private var claims: [ObjectIdentifier: Claim] = [:]
@@ -323,7 +297,7 @@ final class KaraokePlayerSweep {
             }
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
-            writeDebugLog("[Karaoke] player sweep timer started (nativeLineKaraoke=\(UserDefaults.karaokeOptions.nativeLineKaraoke))")
+            writeDebugLog("[Karaoke] player sweep timer started (native line: line-by-line)")
         }
     }
 
@@ -673,14 +647,6 @@ final class KaraokePlayerSweep {
     }
 
     private func restore(_ claim: Claim, reason: String) {
-        if claim.overlayController != nil {
-            writeDebugLog("[Karaoke] native line overlay unmounted reason=\(reason) track=\(claim.trackId)")
-        }
-        // Overlay teardown and alpha restore are unconditional:
-        // in overlay mode the label still holds Spotify's own
-        // text, so the text-match guard below would skip it and
-        // leave the native line invisible.
-        claim.overlayController?.view.removeFromSuperview()
         guard let label = claim.label else { return }
         label.alpha = claim.originalAlpha
         guard label.text?.trimmingCharacters(in: .whitespaces) == claim.appliedText
@@ -692,82 +658,13 @@ final class KaraokePlayerSweep {
         }
     }
 
-    // Pin the word-by-word overlay over the claimed label. Returns
-    // false when the overlay cannot mount (pre-iOS 15, label not in
-    // a hierarchy yet) so the caller falls back to the stepwise
-    // attributed sweep for this tick.
-    private func applyOverlay(label: UILabel, key: ObjectIdentifier,
-                              line: KaraokeLineDto, lyrics: KaraokeLyricsDto,
-                              targetText: String) -> Bool {
-        guard #available(iOS 15.0, *), let superview = label.superview,
-              label.bounds.width > 10 else { return false }
-        let options = UserDefaults.karaokeOptions
-        var displayLine = line
-        if options.simplifyChinese {
-            displayLine.syllables = line.syllables.map {
-                var syllable = $0
-                syllable.text = syllable.text.simplifiedChinese
-                return syllable
-            }
-        }
-        let direction = displayLine.strongDirection
-        let layout = KaraokeLineLayout(
-            words: displayLine.words,
-            isRTL: direction.map { $0 == .rightToLeft } ?? lyrics.isRTL
-        )
-        let fontSize = label.font?.pointSize ?? 20
-        let width = label.bounds.width
-        let overlayKey = "\(claims[key]?.trackId ?? "")|\(line.startMs)|\(Int(width))|\(Int(fontSize))|\(options.simplifyChinese)"
-        let rootView = KaraokeNativeLineView(
-            layout: layout,
-            width: width,
-            fontSize: fontSize,
-            syncOffsetMs: Int(options.syncOffsetSeconds * 1000)
-        )
-        let controller: UIHostingController<KaraokeNativeLineView>
-        if let existing = claims[key]?.overlayController as? UIHostingController<KaraokeNativeLineView> {
-            controller = existing
-            if claims[key]?.overlayKey != overlayKey {
-                controller.rootView = rootView
-            }
-        } else {
-            controller = UIHostingController(rootView: rootView)
-            controller.view.backgroundColor = .clear
-            controller.view.isUserInteractionEnabled = false
-            claims[key]?.overlayController = controller
-            writeDebugLog("[Karaoke] native line karaoke overlay mounted (label frame \(label.frame), font \(fontSize)pt, syllables=\(line.syllables.count))")
-        }
-        if controller.view.superview !== superview {
-            superview.addSubview(controller.view)
-            // Pin to the label with constraints instead of copying
-            // its frame on the 0.1s sweep tick: the preview is a
-            // vertical pager, and frame-copying made the overlay
-            // follow the pager's scroll in 0.1s steps (visible
-            // judder at every line change). Constraints track the
-            // label continuously through scroll and rotation.
-            // Padded vertically for the glow/scale pop.
-            controller.view.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                controller.view.leadingAnchor.constraint(equalTo: label.leadingAnchor, constant: -2),
-                controller.view.trailingAnchor.constraint(equalTo: label.trailingAnchor, constant: 2),
-                controller.view.topAnchor.constraint(equalTo: label.topAnchor, constant: -10),
-                controller.view.bottomAnchor.constraint(equalTo: label.bottomAnchor, constant: 10),
-            ])
-        }
-        label.alpha = 0
-        claims[key]?.overlayKey = overlayKey
-        claims[key]?.appliedText = targetText
-        claims[key]?.appliedSungCount = -1
-        return true
-    }
-
     private func logClaimMode(_ mode: String, trackId: String,
                               line: KaraokeLineDto, lyrics: KaraokeLyricsDto) {
         let entry = "\(mode)|\(trackId)|\(line.startMs)"
         guard entry != lastClaimModeLog else { return }
         lastClaimModeLog = entry
         let wordLines = lyrics.lines.filter { $0.syllables.count > 1 }.count
-        writeDebugLog("[Karaoke] native line claim mode=\(mode) key=\(trackId) line='\(line.plainText)' syllables=\(line.syllables.count) wordLines=\(wordLines)/\(lyrics.lines.count) latched=\(overlayLatchedTrackId == trackId) provider=\(lyrics.providerName ?? "?")")
+        writeDebugLog("[Karaoke] native line claim mode=\(mode) key=\(trackId) line='\(line.plainText)' syllables=\(line.syllables.count) wordLines=\(wordLines)/\(lyrics.lines.count) provider=\(lyrics.providerName ?? "?")")
     }
 
     private func tick() {
@@ -793,7 +690,7 @@ final class KaraokePlayerSweep {
         let displayKey = KaraokeLyricsStore.shared.liveDisplayKey(trackerTrackId: trackerTrackId)
         let trackId = displayKey ?? trackerTrackId
         let lyrics = trackId.flatMap { KaraokeLyricsStore.shared.lyrics(forTrackId: $0) }
-        let guardState = "views=\(views.count) replacing=\(replacing) track=\(trackId ?? "nil") tracker=\(trackerTrackId ?? "nil") display=\(displayKey ?? "nil") lyrics=\(lyrics?.lines.count ?? -1) nativeLine=\(UserDefaults.karaokeOptions.nativeLineKaraoke)"
+        let guardState = "views=\(views.count) replacing=\(replacing) track=\(trackId ?? "nil") tracker=\(trackerTrackId ?? "nil") display=\(displayKey ?? "nil") lyrics=\(lyrics?.lines.count ?? -1)"
         if guardState != lastGuardState {
             lastGuardState = guardState
             writeDebugLog("[Karaoke] player sweep state: \(guardState)")
@@ -813,9 +710,7 @@ final class KaraokePlayerSweep {
             if replacing, let trackId = trackId,
                lastLyricsTrackId == trackId,
                CACurrentMediaTime() - lastLyricsPresentAt < 2,
-               claims.values.contains(where: {
-                   $0.trackId == trackId && $0.overlayController != nil
-               }) {
+               claims.values.contains(where: { $0.trackId == trackId }) {
                 return
             }
             restoreAll(reason: !replacing ? "replacement-off"
@@ -855,11 +750,11 @@ final class KaraokePlayerSweep {
             restoreAll(reason: "empty-line")
             return
         }
-        // Only real word timing sweeps: a line-synced DTO has one
-        // whole-line syllable, shown plain white (Kugou fallback).
-        let sungCount = line.syllables.count > 1
-            ? ranges.filter { positionMs >= $0.endMs }.count
-            : ranges.count
+        // Line-by-line (Brandy 2026-12-12: native single line back
+        // to line-by-line): the whole line shows at once, no
+        // per-syllable sweep. Word-by-word stays in the custom
+        // lyrics view only.
+        let sungCount = ranges.count
 
         // Every line of ours, for recognising a label Spotify already
         // filled from the replaced color-lyrics payload.
@@ -989,60 +884,11 @@ final class KaraokePlayerSweep {
                 )
             }
 
-            // Word-by-word overlay (default on): smooth fill + glow
-            // via KaraokeLineView over the alpha-hidden native
-            // label. The fill mode is latched per track, not per
-            // line (see overlayLatchedTrackId): a word-timed DTO
-            // keeps the overlay through its one-syllable lines
-            // instead of alternating 逐字 / 整行白; only a DTO
-            // with no word timing anywhere renders line-only.
-            let wordLineCount = lyrics.lines.filter { $0.syllables.count > 1 }.count
-            let dtoWordTimed = wordLineCount > 0
-                && wordLineCount * 4 >= lyrics.lines.count
-            if dtoWordTimed, overlayLatchedTrackId != trackId {
-                overlayLatchedTrackId = trackId
-                writeDebugLog("[Karaoke] native line fill mode latched=overlay track=\(trackId) wordLines=\(wordLineCount)/\(lyrics.lines.count)")
-            }
-            let wantOverlay = UserDefaults.karaokeOptions.nativeLineKaraoke
-                && (dtoWordTimed || overlayLatchedTrackId == trackId)
-            if wantOverlay {
-                if applyOverlay(label: label, key: key, line: line,
-                                lyrics: lyrics, targetText: targetText) {
-                    overlayFailSince[key] = nil
-                    logClaimMode("overlay", trackId: trackId, line: line, lyrics: lyrics)
-                    continue
-                }
-                // Mount failed this tick. With an overlay already
-                // mounted, ride out a transient layout/reuse
-                // failure instead of tearing down to stepwise
-                // white and remounting next tick.
-                if claims[key]?.overlayController != nil {
-                    let since = overlayFailSince[key] ?? CACurrentMediaTime()
-                    overlayFailSince[key] = since
-                    if CACurrentMediaTime() - since < 1.5 {
-                        logClaimMode("overlay-hold", trackId: trackId, line: line, lyrics: lyrics)
-                        continue
-                    }
-                    writeDebugLog("[Karaoke] native line overlay mount failing >1.5s, falling back to stepwise")
-                }
-            }
-            // Flat-white single line with no fill means one of:
-            // line-only DTO (no word timing, plain by design),
-            // toggle off, overlay unmountable, or the preview was
-            // never claimed (no claim-mode log at all). Say which.
-            logClaimMode(!UserDefaults.karaokeOptions.nativeLineKaraoke ? "toggle-off"
-                            : wantOverlay ? "stepwise" : "line-only",
-                         trackId: trackId, line: line, lyrics: lyrics)
-            if claims[key]?.overlayController != nil {
-                writeDebugLog("[Karaoke] native line overlay unmounted reason=\(!UserDefaults.karaokeOptions.nativeLineKaraoke ? "toggle-off" : wantOverlay ? "mount-failed" : "line-only") track=\(trackId)")
-                claims[key]?.overlayController?.view.removeFromSuperview()
-                claims[key]?.overlayController = nil
-                claims[key]?.overlayKey = ""
-                overlayFailSince[key] = nil
-                label.alpha = claims[key]?.originalAlpha ?? 1
-                claims[key]?.appliedText = ""
-                claims[key]?.appliedSungCount = -1
-            }
+            // Native single line is line-by-line only: no overlay
+            // is ever mounted here (word-by-word + glow live in
+            // the custom lyrics view). The claimed label below is
+            // painted whole-line white and swaps per line.
+            logClaimMode("line", trackId: trackId, line: line, lyrics: lyrics)
 
             // Already showing our line with the right sweep state:
             // leave it (Spotify writing its own text back changes
@@ -1057,19 +903,9 @@ final class KaraokePlayerSweep {
                 string: targetText,
                 attributes: [
                     .font: label.font as Any,
-                    .foregroundColor: UIColor.white.withAlphaComponent(0.45),
+                    .foregroundColor: UIColor.white,
                 ]
             )
-            // Ranges were built on the untrimmed plain text; shift by
-            // any leading whitespace trimming removed.
-            let leading = plain.count - plain.drop(while: { $0 == " " }).count
-            for (range, endMs) in ranges where positionMs >= endMs || line.syllables.count <= 1 {
-                let shifted = NSRange(location: range.location - leading, length: range.length)
-                if shifted.location >= 0,
-                   shifted.location + shifted.length <= (targetText as NSString).length {
-                    attributed.addAttribute(.foregroundColor, value: UIColor.white, range: shifted)
-                }
-            }
             label.attributedText = attributed
             claims[key]?.appliedText = targetText
             claims[key]?.appliedSungCount = sungCount
@@ -1082,12 +918,11 @@ final class KaraokePlayerSweep {
         // Any claim not touched this tick belongs to a container
         // that is no longer the chosen preview (scrolled away,
         // Canvas took over, discovery dropped it): hand the label
-        // back — overlay removed, alpha and original text
+        // back — alpha and original text
         // restored — instead of leaving our line painted on it.
         for (key, claim) in Array(claims) where !touchedClaims.contains(key) {
             restore(claim, reason: "claim-moved")
             claims.removeValue(forKey: key)
-            overlayFailSince[key] = nil
         }
     }
 }
