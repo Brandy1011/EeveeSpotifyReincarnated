@@ -28,6 +28,10 @@ struct KaraokeLineView: View {
     let alignment: HorizontalAlignment
     /// User lyric-size multiplier from the "..." menu (1 = default).
     var fontScale: Double = 1.0
+    /// Fixed base size overriding the active/inactive defaults —
+    /// the native Now Playing line overlay passes the native
+    /// label's font size so it matches the line it replaces.
+    var baseFontSize: CGFloat? = nil
     /// User lyric-blur setting from the "..." menu, passed in so slider
     /// changes re-render live instead of reading UserDefaults here.
     var blurIntensity: Double = 0.7
@@ -39,7 +43,7 @@ struct KaraokeLineView: View {
 
     /// LyricsNow: the current line is much larger and bold (~38pt) than the
     /// rest (~28pt), scaled by the user's lyric-size setting.
-    private var fontSize: CGFloat { (isActiveLine ? 38 : 28) * CGFloat(fontScale) }
+    private var fontSize: CGFloat { (baseFontSize ?? (isActiveLine ? 38 : 28)) * CGFloat(fontScale) }
 
     private var lineOpacity: Double {
         if isActiveLine { return 1.0 }

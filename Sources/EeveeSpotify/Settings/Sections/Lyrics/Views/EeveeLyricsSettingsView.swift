@@ -105,6 +105,11 @@ struct EeveeLyricsSettingsView: View {
                     isOn: $karaokeOptions.showTranslation
                 )
 
+                Toggle(
+                    "karaoke_native_line".localized,
+                    isOn: $karaokeOptions.nativeLineKaraoke
+                )
+
                 HStack {
                     Text("karaoke_sync_offset".localized)
                     Spacer()

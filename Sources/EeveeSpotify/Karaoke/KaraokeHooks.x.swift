@@ -240,6 +240,15 @@ final class KaraokePlayerSweep {
         var trackId: String
         var appliedText: String
         var appliedSungCount: Int
+        // Word-by-word overlay (KaraokeNativeLineView hosted over
+        // the label, label alpha-hidden). Stored as UIViewController
+        // because the hosted SwiftUI view is iOS 15+ while this
+        // sweep is not availability-gated. overlayKey identifies
+        // the root view currently installed, so the 0.1s timer only
+        // swaps it when line/track/geometry actually changes.
+        var overlayController: UIViewController?
+        var overlayKey: String = ""
+        var originalAlpha: CGFloat = 1
     }
     private var claims: [ObjectIdentifier: Claim] = [:]
 
@@ -280,8 +289,14 @@ final class KaraokePlayerSweep {
     // that newer text wins and is left alone.
     private func restoreAll() {
         for claim in claims.values {
-            guard let label = claim.label,
-                  label.text?.trimmingCharacters(in: .whitespaces) == claim.appliedText
+            // Overlay teardown and alpha restore are unconditional:
+            // in overlay mode the label still holds Spotify's own
+            // text, so the text-match guard below would skip it and
+            // leave the native line invisible.
+            claim.overlayController?.view.removeFromSuperview()
+            guard let label = claim.label else { continue }
+            label.alpha = claim.originalAlpha
+            guard label.text?.trimmingCharacters(in: .whitespaces) == claim.appliedText
             else { continue }
             if let originalAttributed = claim.originalAttributed {
                 label.attributedText = originalAttributed
@@ -290,6 +305,65 @@ final class KaraokePlayerSweep {
             }
         }
         claims.removeAll()
+    }
+
+    // Pin the word-by-word overlay over the claimed label. Returns
+    // false when the overlay cannot mount (pre-iOS 15, label not in
+    // a hierarchy yet) so the caller falls back to the stepwise
+    // attributed sweep for this tick.
+    private func applyOverlay(label: UILabel, key: ObjectIdentifier,
+                              line: KaraokeLineDto, lyrics: KaraokeLyricsDto,
+                              targetText: String) -> Bool {
+        guard #available(iOS 15.0, *), let superview = label.superview,
+              label.bounds.width > 10 else { return false }
+        let options = UserDefaults.karaokeOptions
+        var displayLine = line
+        if options.simplifyChinese {
+            displayLine.syllables = line.syllables.map {
+                var syllable = $0
+                syllable.text = syllable.text.simplifiedChinese
+                return syllable
+            }
+        }
+        let direction = displayLine.strongDirection
+        let layout = KaraokeLineLayout(
+            words: displayLine.words,
+            isRTL: direction.map { $0 == .rightToLeft } ?? lyrics.isRTL
+        )
+        let fontSize = label.font?.pointSize ?? 20
+        let width = label.bounds.width
+        let overlayKey = "\(claims[key]?.trackId ?? "")|\(line.startMs)|\(Int(width))|\(Int(fontSize))|\(options.simplifyChinese)"
+        let rootView = KaraokeNativeLineView(
+            layout: layout,
+            width: width,
+            fontSize: fontSize,
+            syncOffsetMs: Int(options.syncOffsetSeconds * 1000)
+        )
+        let controller: UIHostingController<KaraokeNativeLineView>
+        if let existing = claims[key]?.overlayController as? UIHostingController<KaraokeNativeLineView> {
+            controller = existing
+            if claims[key]?.overlayKey != overlayKey {
+                controller.rootView = rootView
+            }
+        } else {
+            controller = UIHostingController(rootView: rootView)
+            controller.view.backgroundColor = .clear
+            controller.view.isUserInteractionEnabled = false
+            claims[key]?.overlayController = controller
+            writeDebugLog("[Karaoke] native line karaoke overlay mounted (label frame \(label.frame), font \(fontSize)pt)")
+        }
+        if controller.view.superview !== superview {
+            superview.addSubview(controller.view)
+        }
+        // Pad vertically for the glow/scale pop; the label's own
+        // frame stays the layout anchor across rotation and
+        // track changes because this runs every tick.
+        controller.view.frame = label.frame.insetBy(dx: -2, dy: -10)
+        label.alpha = 0
+        claims[key]?.overlayKey = overlayKey
+        claims[key]?.appliedText = targetText
+        claims[key]?.appliedSungCount = -1
+        return true
     }
 
     private func tick() {
@@ -388,8 +462,30 @@ final class KaraokePlayerSweep {
                     originalAttributed: label.attributedText,
                     trackId: trackId,
                     appliedText: "",
-                    appliedSungCount: -1
+                    appliedSungCount: -1,
+                    originalAlpha: label.alpha
                 )
+            }
+
+            // Word-by-word overlay (default on): smooth fill + glow
+            // via KaraokeLineView over the alpha-hidden native
+            // label. Only with real syllable timing; line-only
+            // lyrics keep the plain attributed replacement below.
+            // Toggle off or overlay unmountable falls through to
+            // the previous stepwise sweep.
+            if UserDefaults.karaokeOptions.nativeLineKaraoke,
+               line.syllables.count > 1,
+               applyOverlay(label: label, key: key, line: line,
+                            lyrics: lyrics, targetText: targetText) {
+                continue
+            }
+            if claims[key]?.overlayController != nil {
+                claims[key]?.overlayController?.view.removeFromSuperview()
+                claims[key]?.overlayController = nil
+                claims[key]?.overlayKey = ""
+                label.alpha = claims[key]?.originalAlpha ?? 1
+                claims[key]?.appliedText = ""
+                claims[key]?.appliedSungCount = -1
             }
 
             // Already showing our line with the right sweep state:

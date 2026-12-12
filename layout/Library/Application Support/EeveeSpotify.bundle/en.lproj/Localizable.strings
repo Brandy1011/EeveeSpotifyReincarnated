@@ -1175,6 +1175,7 @@ karaoke_glow_intensity = "Glow intensity";
 karaoke_font_size = "Lyric size";
 karaoke_simplify_chinese = "Traditional to Simplified";
 karaoke_show_translation = "Chinese translation";
+karaoke_native_line = "Now Playing lyric line karaoke";
 karaoke_translation_footer = "For foreign-language songs, the provider's Chinese translation shows under the current line when available.";
 karaoke_sync_offset = "Lyric sync offset";
 karaoke_sync_reset = "Reset";

@@ -519,6 +519,7 @@ karaoke_glow_intensity = "发光强度";
 karaoke_font_size = "歌词大小";
 karaoke_simplify_chinese = "繁体转简体";
 karaoke_show_translation = "外文附加翻译中文";
+karaoke_native_line = "播放页单行歌词逐字";
 karaoke_translation_footer = "外文歌词有中文翻译时，显示在当前行下方（翻译来自歌词源，没有则不显示）。";
 karaoke_sync_offset = "歌词同步偏移";
 karaoke_sync_reset = "重置";

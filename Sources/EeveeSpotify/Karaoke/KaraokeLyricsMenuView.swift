@@ -54,6 +54,7 @@ struct KaraokeLyricsMenuView: View {
                 Section {
                     Toggle("karaoke_simplify_chinese".localized, isOn: $options.simplifyChinese)
                     Toggle("karaoke_show_translation".localized, isOn: $options.showTranslation)
+                    Toggle("karaoke_native_line".localized, isOn: $options.nativeLineKaraoke)
                 } footer: {
                     Text("karaoke_translation_footer".localized)
                 }
