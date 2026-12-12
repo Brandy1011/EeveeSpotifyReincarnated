@@ -96,18 +96,21 @@ enum ManualLyricsMatcher {
         let keyword = "\(title) \(artist)".trimmingCharacters(in: .whitespaces)
         guard !keyword.isEmpty else { return [] }
         var candidates: [ManualMatchCandidate] = []
-        if let found = try? QishuiLyricsRepository.shared.searchCandidates(keyword: keyword) {
-            candidates.append(contentsOf: found)
+        // Per-source results/errors are logged: a silently swallowed
+        // throw here looked exactly like "manual match doesn't work".
+        func collect(_ provider: LyricsSource, _ search: () throws -> [ManualMatchCandidate]) {
+            do {
+                let found = try search()
+                writeDebugLog("[Lyrics] manual match candidates \(provider.description): \(found.count)")
+                candidates.append(contentsOf: found)
+            } catch {
+                writeDebugLog("[Lyrics] manual match candidates \(provider.description) failed: \(error)")
+            }
         }
-        if let found = try? QQMusicLyricsRepository.shared.searchCandidates(keyword: keyword) {
-            candidates.append(contentsOf: found)
-        }
-        if let found = try? NetEaseLyricsRepository.shared.searchCandidates(keyword: keyword) {
-            candidates.append(contentsOf: found)
-        }
-        if let found = try? KugouLyricsRepository.shared.searchCandidates(keyword: keyword) {
-            candidates.append(contentsOf: found)
-        }
+        collect(.qishui) { try QishuiLyricsRepository.shared.searchCandidates(keyword: keyword) }
+        collect(.qqmusic) { try QQMusicLyricsRepository.shared.searchCandidates(keyword: keyword) }
+        collect(.netease) { try NetEaseLyricsRepository.shared.searchCandidates(keyword: keyword) }
+        collect(.kugou) { try KugouLyricsRepository.shared.searchCandidates(keyword: keyword) }
         let chainOrder: [LyricsSource] = [.qishui, .qqmusic, .netease, .kugou]
         return candidates.sorted { a, b in
             if a.hasWordTiming != b.hasWordTiming { return a.hasWordTiming }

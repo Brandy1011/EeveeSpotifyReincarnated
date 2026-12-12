@@ -14,6 +14,7 @@ struct ManualLyricsMatchView: View {
     @State private var searchArtist: String = ""
     @State private var candidates: [ManualMatchCandidate] = []
     @State private var isSearching = false
+    @State private var isApplying = false
     @State private var savedMessage: String? = nil
 
     var body: some View {
@@ -32,7 +33,7 @@ struct ManualLyricsMatchView: View {
                 }
                 .disabled(isSearching || searchTitle.trimmingCharacters(in: .whitespaces).isEmpty)
             } footer: {
-                Text("歌词匹配错误时，在这里手动搜索并选择正确的歌词，下次播放这首歌会直接使用。带逐字时间的歌词排在前面。")
+                Text("歌词匹配错误时，在这里手动搜索并选择正确的歌词，选择后立即生效。带逐字时间的歌词排在前面。")
             }
 
             if let savedMessage = savedMessage {
@@ -64,6 +65,7 @@ struct ManualLyricsMatchView: View {
                                     .foregroundColor(.secondary)
                             }
                         }
+                        .disabled(isApplying)
                     }
                 } header: {
                     Text("搜索结果（逐字歌词优先）")
@@ -94,7 +96,10 @@ struct ManualLyricsMatchView: View {
     }
 
     private func prefillFromNowPlaying() {
-        if let reported = KaraokePlaybackTracker.shared.playerReportedTrackId(), !reported.isEmpty {
+        // Player-reported ID first; fall back to the last lyrics-fetch ID
+        // so the pick still saves against the playing track when the
+        // player observer hasn't reported one (empty ID = save no-op).
+        if let reported = KaraokePlaybackTracker.shared.currentTrackId(), !reported.isEmpty {
             trackId = reported
         }
         var npTitle: String? = nil
@@ -110,6 +115,7 @@ struct ManualLyricsMatchView: View {
         }
         if let title = npTitle, !title.isEmpty { searchTitle = title }
         if let artist = npArtist, !artist.isEmpty { searchArtist = artist }
+        writeDebugLog("[Lyrics] manual match opened: trackId=\(trackId.isEmpty ? "EMPTY" : trackId) title='\(searchTitle)' artist='\(searchArtist)' existingOverride=\(ManualLyricsOverrideStore.shared.override(forTrackId: trackId) != nil)")
     }
 
     private func runSearch() {
@@ -119,11 +125,13 @@ struct ManualLyricsMatchView: View {
         isSearching = true
         savedMessage = nil
         candidates = []
+        writeDebugLog("[Lyrics] manual match search: title='\(title)' artist='\(artist)' trackId=\(trackId.isEmpty ? "EMPTY" : trackId)")
         DispatchQueue.global(qos: .userInitiated).async {
             let found = ManualLyricsMatcher.search(title: title, artist: artist)
             DispatchQueue.main.async {
                 candidates = found
                 isSearching = false
+                writeDebugLog("[Lyrics] manual match search done: \(found.count) candidates")
                 if found.isEmpty {
                     savedMessage = "没有找到匹配的歌词。"
                 }
@@ -133,6 +141,7 @@ struct ManualLyricsMatchView: View {
 
     private func save(_ candidate: ManualMatchCandidate) {
         guard !trackId.isEmpty else {
+            writeDebugLog("[Lyrics] manual match save blocked: empty trackId (candidate \(candidate.provider.description) '\(candidate.title)')")
             savedMessage = "当前没有正在播放的歌曲，无法保存。"
             return
         }
@@ -143,12 +152,30 @@ struct ManualLyricsMatchView: View {
             artist: candidate.artist
         )
         ManualLyricsOverrideStore.shared.setOverride(override, forTrackId: trackId)
-        savedMessage = "已保存：\(candidate.title)（\(candidate.provider.description)），下次直接使用。"
+        // Apply NOW: persisting alone did nothing visible — Spotify
+        // caches lyrics per track and the open view ignored same-track
+        // replacements, so the pick only surfaced on a later fetch.
+        isApplying = true
+        savedMessage = "已保存：\(candidate.title)（\(candidate.provider.description)），正在应用…"
+        forceRefreshLyricsAfterManualMatch(trackId: trackId) { applied in
+            isApplying = false
+            savedMessage = applied
+                ? "已应用：\(candidate.title)（\(candidate.provider.description)）。"
+                : "已保存：\(candidate.title)（\(candidate.provider.description)），但立即应用失败，下次播放时重试。"
+        }
     }
 
     private func clearOverride() {
         guard !trackId.isEmpty else { return }
         ManualLyricsOverrideStore.shared.removeOverride(forTrackId: trackId)
-        savedMessage = "已清除这首歌的手动匹配。"
+        writeDebugLog("[Lyrics] manual match cleared for \(trackId), re-running automatic chain")
+        isApplying = true
+        savedMessage = "已清除这首歌的手动匹配，正在重新自动匹配…"
+        forceRefreshLyricsAfterManualMatch(trackId: trackId) { applied in
+            isApplying = false
+            savedMessage = applied
+                ? "已清除手动匹配，已恢复自动匹配歌词。"
+                : "已清除手动匹配，下次播放时重新自动匹配。"
+        }
     }
 }

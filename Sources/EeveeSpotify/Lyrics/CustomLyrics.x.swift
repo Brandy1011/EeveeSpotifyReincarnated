@@ -432,6 +432,58 @@ func prefetchLyricsIfNeeded(trackId: String) {
     }
 }
 
+/// Manual-match pick/clear: re-run the fetch for the playing track NOW
+/// and publish the result, instead of only persisting the override and
+/// waiting for Spotify to ask again (it caches lyrics per track, so the
+/// pick appeared to do nothing — on-device report 2026-12-12). The fetch
+/// itself checks the manual override first, so this applies the pick;
+/// after a clear it re-runs the automatic chain. Completion runs on the
+/// main queue with whether lyrics were produced.
+func forceRefreshLyricsAfterManualMatch(trackId: String, completion: @escaping (Bool) -> Void) {
+    guard !trackId.isEmpty else {
+        DispatchQueue.main.async { completion(false) }
+        return
+    }
+    // Any prefetched payload for this track predates the pick.
+    if prefetchedResult?.trackId == trackId {
+        prefetchedResult = nil
+    }
+    writeDebugLog("[Lyrics] manual match change: force-refreshing lyrics for \(trackId)")
+    DispatchQueue.global(qos: .userInitiated).async {
+        do {
+            let lyrics = try loadCustomLyricsForTrackId(trackId)
+            if let data = try? lyrics.serializedData() {
+                prefetchedResult = PrefetchedLyrics(trackId: trackId, source: .defaultSource, data: data)
+            }
+            let karaoke = KaraokeLyricsStore.shared.lyrics(forTrackId: trackId)
+            writeDebugLog("[Lyrics] manual match applied for \(trackId): karaoke lines=\(karaoke?.lines.count ?? 0) provider=\(karaoke?.providerName ?? "nil")")
+            DispatchQueue.main.async { completion(true) }
+        } catch {
+            // The full fetch resolves title/artist before it ever looks
+            // at the override; if that metadata step fails, fetch the
+            // picked lyrics directly (no metadata needed) and publish
+            // them for the custom view.
+            let karaokeMark = KaraokeLyricsStore.shared.mark()
+            if let manual = ManualLyricsOverrideStore.shared.override(forTrackId: trackId),
+               let dto = try? ManualLyricsOverrideStore.shared.fetchOverrideLyrics(manual, spotifyTrackId: trackId) {
+                let source = LyricsSource.fromProviderCredit(dto.providerCredit)
+                // Word-timed providers publish during the fetch; line-only
+                // picks (Kugou Meting, QQ/NetEase LRC fallback) need the
+                // line-synced publish, replacing whatever was shown.
+                if !KaraokeLyricsStore.shared.wasSet(trackId: trackId, since: karaokeMark),
+                   let karaoke = KaraokeLyricsDto.lineSynced(from: dto, providerName: source.description) {
+                    KaraokeLyricsStore.shared.set(trackId: trackId, lyrics: karaoke)
+                }
+                writeDebugLog("[Lyrics] manual match applied via direct override fetch for \(trackId) (full refresh failed: \(error))")
+                DispatchQueue.main.async { completion(true) }
+                return
+            }
+            writeDebugLog("[Lyrics] manual match force-refresh failed for \(trackId): \(error)")
+            DispatchQueue.main.async { completion(false) }
+        }
+    }
+}
+
 /// Returns a serialized empty `Lyrics` protobuf payload.
 /// Used as a fallback when every lyrics source (including Genius fallback) fails,
 /// so we show "no lyrics" instead of leaking Spotify's own response.

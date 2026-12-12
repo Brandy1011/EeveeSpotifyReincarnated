@@ -17,6 +17,12 @@ final class KaraokeLyricsViewModel: ObservableObject {
     private var observer: NSObjectProtocol?
     private var retryWork: DispatchWorkItem?
     private var attempts = 0
+    /// Store serial of the lyrics currently applied. A newer serial for
+    /// the same track (manual-match pick, refetch) must replace the
+    /// shown lyrics — previously sync() only applied same-track lyrics
+    /// when none were shown yet, so a manual pick never took effect
+    /// while the song kept playing.
+    private var appliedSerial = 0
 
     private let maxAttempts = 4
     private let retryInterval: TimeInterval = 2.0
@@ -24,6 +30,9 @@ final class KaraokeLyricsViewModel: ObservableObject {
     init(trackId: String?, lyrics: KaraokeLyricsDto, onNoLyrics: @escaping () -> Void) {
         self.trackId = trackId
         self.onNoLyrics = onNoLyrics
+        if let trackId {
+            appliedSerial = KaraokeLyricsStore.shared.writtenSerial(forTrackId: trackId)
+        }
         apply(lyrics)
         observer = NotificationCenter.default.addObserver(
             forName: .eeveeKaraokeLyricsChanged, object: nil, queue: .main
@@ -62,13 +71,21 @@ final class KaraokeLyricsViewModel: ObservableObject {
         guard let playing = KaraokePlaybackTracker.shared.currentTrackId() else { return }
 
         let stored = KaraokeLyricsStore.shared.lyrics(forTrackId: playing)
+        let serial = KaraokeLyricsStore.shared.writtenSerial(forTrackId: playing)
         if playing != trackId {
             retryWork?.cancel()
             retryWork = nil
             attempts = 0
             trackId = playing
+            appliedSerial = serial
             apply(stored)
-        } else if lyrics == nil, let stored {
+        } else if let stored, lyrics == nil || serial != appliedSerial {
+            // Same track, newer lyrics (manual-match pick or refetch):
+            // swap them in now instead of waiting for the next song.
+            if lyrics != nil {
+                writeDebugLog("[Karaoke] same-track lyrics replaced for \(playing) (serial \(appliedSerial) -> \(serial), provider \(stored.providerName ?? "nil"))")
+            }
+            appliedSerial = serial
             apply(stored)
         }
 

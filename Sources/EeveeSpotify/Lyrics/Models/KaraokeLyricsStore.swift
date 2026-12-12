@@ -67,6 +67,15 @@ final class KaraokeLyricsStore {
         return (written[trackId] ?? 0) > mark
     }
 
+    /// Serial of the track's latest `set` (0 when none). The open lyrics
+    /// view compares it against what it last applied, so a manual-match
+    /// pick for the SAME playing track swaps the shown lyrics instead of
+    /// being ignored until the track changes.
+    func writtenSerial(forTrackId trackId: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return written[trackId] ?? 0
+    }
+
     /// Ends a provider fetch: the button shows only lyrics a fetch actually produced, so a
     /// track keeps its entry only if it was set after `mark`.
     func settle(trackId: String, since mark: Int) {
