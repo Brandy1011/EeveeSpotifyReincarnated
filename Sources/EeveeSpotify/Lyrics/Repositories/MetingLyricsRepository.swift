@@ -870,9 +870,22 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
     /// NetEase has no match — fall back to Kugou, the last provider in the
     /// fixed chain (Qishui -> QQ -> NetEase -> Kugou).
     override func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
+        try getLyrics(query, options: options, lineFallback: nil)
+    }
+
+    /// Word-first chain with a stashed line-only fallback (Qishui
+    /// 整行兜底, Brandy 2026-12-12): NetEase YRC word timing still wins;
+    /// with no word timing anywhere, the stash serves ahead of Kugou
+    /// line lyrics. The stash is line-timed only — the caller publishes
+    /// it via lineSynced, no word timing is synthesized.
+    func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions, lineFallback: LyricsDto?) throws -> LyricsDto {
         do {
             return try directGetLyrics(query, options: options)
         } catch LyricsError.noSuchSong {
+            if let lineFallback {
+                writeDebugLog("[汽水音乐] No word timing from QQ/NetEase for '\(query.title)' / '\(query.primaryArtist)'; using stashed Qishui line lyrics as 整行兜底 (\(lineFallback.lines.count) lines) ahead of 酷狗音乐")
+                return lineFallback
+            }
             writeDebugLog("[网易云音乐] No NetEase match for '\(query.title)' / '\(query.primaryArtist)', falling back to 酷狗音乐")
             return try KugouLyricsRepository.shared.getLyrics(query, options: options)
         }
@@ -1356,5 +1369,12 @@ final class QQMusicLyricsRepository: LyricsRepository {
         // Manual QQ matches still fetch LRC (explicit user choice).
         writeDebugLog("[QQ音乐] QQ word timing (QRC) not cracked; line-only QQ does not count as a hit, falling through to 网易云音乐 YRC")
         return try neteaseFallback.getLyrics(query, options: options)
+    }
+
+    /// Same pass-through, carrying Qishui's stashed line-only fallback
+    /// so NetEase can serve it ahead of Kugou when no word timing hits.
+    func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions, lineFallback: LyricsDto?) throws -> LyricsDto {
+        writeDebugLog("[QQ音乐] QQ word timing (QRC) not cracked; line-only QQ does not count as a hit, falling through to 网易云音乐 YRC")
+        return try neteaseFallback.getLyrics(query, options: options, lineFallback: lineFallback)
     }
 }

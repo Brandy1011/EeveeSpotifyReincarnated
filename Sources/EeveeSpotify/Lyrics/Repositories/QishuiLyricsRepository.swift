@@ -729,6 +729,18 @@ final class QishuiLyricsRepository: LyricsRepository {
             let lineStart = Int(nsLine.substring(with: lineMatch.range(at: 1))) ?? 0
 
             let wordMatches = wordRegex.matches(in: line, range: fullRange)
+            if wordMatches.isEmpty {
+                // Line-only line: `[lineStart,lineDuration]` followed by
+                // plain text with no word tags. Keep it as a line-timed
+                // line (no karaoke entry) so the caller can stash it as
+                // the line-level fallback; never synthesize word timing.
+                let text = nsLine.substring(from: lineMatch.range.location + lineMatch.range.length)
+                    .trimmingCharacters(in: .whitespaces)
+                if !text.isEmpty {
+                    lines.append(LyricsLineDto(content: text.lyricsNoteIfEmpty, offsetMs: lineStart))
+                }
+                continue
+            }
             var words: [SeoWord] = []
             for match in wordMatches {
                 let offset = Int(nsLine.substring(with: match.range(at: 1))) ?? 0
@@ -882,7 +894,11 @@ final class QishuiLyricsRepository: LyricsRepository {
 
     // MARK: - LyricsRepository
 
-    private func qishuiLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
+    /// Word-timed Qishui lyrics when available; otherwise the best
+    /// line-only Qishui result stashed along the way (wordTimed=false),
+    /// which the caller holds as fallback while QQ/NetEase try for word
+    /// timing. Throws when Qishui found nothing at all.
+    private func qishuiLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> (dto: LyricsDto, wordTimed: Bool) {
         // Playback runs under the caller's 12 s chain budget; downloads
         // (LyricsDownloadHTTP context) have their own pacing and keep the
         // uncapped retry behaviour.
@@ -909,6 +925,7 @@ final class QishuiLyricsRepository: LyricsRepository {
         ]
 
         var seenKeywords = Set<String>()
+        var lineOnlyStash: LyricsDto?
         for form in forms {
             let keyword = form.keyword.trimmingCharacters(in: .whitespaces)
             guard !keyword.isEmpty, seenKeywords.insert(keyword).inserted else { continue }
@@ -928,12 +945,22 @@ final class QishuiLyricsRepository: LyricsRepository {
 
             do {
                 let (dto, karaoke) = try seoTrackLyrics(for: track.id, deadline: deadline)
-                // Word-first rule: Qishui only counts as a hit with REAL
-                // word timing. A line-only seo_track result falls through
-                // to QQ/NetEase/Kugou instead of winning the chain.
+                // Word-first rule (Brandy 2026-12-12): word timing wins
+                // outright. A line-only seo_track result does not win
+                // yet — it is stashed and QQ/NetEase still get their
+                // word-timing chance; only when no provider has word
+                // timing does the stashed Qishui line result serve as
+                // fallback, ahead of Kugou line lyrics.
                 guard let karaoke else {
-                    writeDebugLog("[汽水音乐] seo_track for '\(track.name)' has no word timing, not a hit; falling through")
-                    throw LyricsError.noSuchSong
+                    if lineOnlyStash == nil {
+                        var stash = dto
+                        if stash.coverArtURL == nil {
+                            stash.coverArtURL = track.coverURL
+                        }
+                        lineOnlyStash = stash
+                        writeDebugLog("[汽水音乐] seo_track for '\(track.name)' line-only (\(dto.lines.count) lines), stashed as 整行兜底; QQ/NetEase word timing still first")
+                    }
+                    continue
                 }
                 // Publish the real word-timed karaoke so the custom view
                 // scrolls word by word; the line-synced publisher skips
@@ -954,9 +981,9 @@ final class QishuiLyricsRepository: LyricsRepository {
                 if dto.coverArtURL == nil, let cover = track.coverURL {
                     var withCover = dto
                     withCover.coverArtURL = cover
-                    return withCover
+                    return (withCover, true)
                 }
-                return dto
+                return (dto, true)
             } catch let abort as QishuiChainAbort {
                 // Budget ran out mid-stage; do not burn the next form.
                 throw abort
@@ -974,12 +1001,23 @@ final class QishuiLyricsRepository: LyricsRepository {
             }
         }
 
+        if let lineOnlyStash {
+            return (lineOnlyStash, false)
+        }
         throw LyricsError.noSuchSong
     }
 
     func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
         do {
-            return try qishuiLyrics(query, options: options)
+            let (dto, wordTimed) = try qishuiLyrics(query, options: options)
+            if wordTimed {
+                return dto
+            }
+            // Line-only Qishui result: hold it as fallback while
+            // QQ/NetEase try for word timing; NetEase serves the stash
+            // instead of Kugou when no word timing exists anywhere.
+            writeDebugLog("[汽水音乐] Qishui line-only result held as 整行兜底 for '\(query.title)' / '\(query.primaryArtist)'; trying QQ/NetEase word timing first")
+            return try qqFallback.getLyrics(query, options: options, lineFallback: dto)
         } catch {
             // Any Qishui failure (blocked, empty, no match, no timed lyrics)
             // falls back to QQ Music, then NetEase, then Kugou — never a missing song by itself.
