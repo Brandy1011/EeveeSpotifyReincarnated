@@ -12,9 +12,75 @@ struct LyricsAvailabilityGroup: HookGroup { }   // 9.1.x+: has_lyrics forcing on
 
 var lyricsState = LyricsLoadingState()
 
+// MARK: - In-flight fetch coalescing
+// Prefetch and the real playback request used to run the whole provider
+// chain twice for the same track: prefetchingTrackId only deduped
+// prefetch-vs-prefetch, so a playback request arriving while a prefetch
+// was still in flight started a second chain (on-device log 2026-12-12:
+// Qishui searched 15x per chain, twice). Concurrent callers for the same
+// track now share one fetch: the first caller leads, the rest wait for
+// its result (or its error).
+private final class InFlightLyricsFetch {
+    private let condition = NSCondition()
+    private var result: Result<Lyrics, Error>?
 
-// Overload for 9.1.6 where we only have track ID from URL
+    func finish(_ result: Result<Lyrics, Error>) {
+        condition.lock()
+        self.result = result
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func waitForResult() throws -> Lyrics {
+        condition.lock()
+        while result == nil {
+            condition.wait()
+        }
+        let finished = result!
+        condition.unlock()
+        return try finished.get()
+    }
+}
+
+private let inFlightLyricsLock = NSLock()
+private var inFlightLyricsFetches: [String: InFlightLyricsFetch] = [:]
+
+/// Coalescing entry point: one chain run per track at a time.
 private func loadCustomLyricsForTrackId(_ trackId: String) throws -> Lyrics {
+    inFlightLyricsLock.lock()
+    if let existing = inFlightLyricsFetches[trackId] {
+        inFlightLyricsLock.unlock()
+        writeDebugLog("[Lyrics] \(trackId): coalesced with in-flight fetch (prefetch/playback dedup)")
+        return try existing.waitForResult()
+    }
+    let fetch = InFlightLyricsFetch()
+    inFlightLyricsFetches[trackId] = fetch
+    inFlightLyricsLock.unlock()
+
+    do {
+        let lyrics = try loadCustomLyricsForTrackIdUncoalesced(trackId)
+        fetch.finish(.success(lyrics))
+        inFlightLyricsLock.lock()
+        if inFlightLyricsFetches[trackId] === fetch {
+            inFlightLyricsFetches[trackId] = nil
+        }
+        inFlightLyricsLock.unlock()
+        return lyrics
+    } catch {
+        fetch.finish(.failure(error))
+        inFlightLyricsLock.lock()
+        if inFlightLyricsFetches[trackId] === fetch {
+            inFlightLyricsFetches[trackId] = nil
+        }
+        inFlightLyricsLock.unlock()
+        throw error
+    }
+}
+
+
+// Overload for 9.1.6 where we only have track ID from URL.
+// The actual chain run; callers go through the coalescing wrapper above.
+private func loadCustomLyricsForTrackIdUncoalesced(_ trackId: String) throws -> Lyrics {
 
     // Fixed automatic chain (Qishui -> QQ -> NetEase -> Kugou); the source
     // picker is removed. Only the on/off toggle (notReplaced) still applies.

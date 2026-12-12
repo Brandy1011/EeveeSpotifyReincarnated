@@ -9,9 +9,13 @@ import Foundation
 /// dead (client-side rendered, empty loader data) and is removed.
 ///
 /// NOTE: search returns an empty body from overseas IPs (most likely
-/// geo-blocked); it is expected to work from a China IP. Every failure
-/// here falls back to QQ Music, then NetEase, then Kugou, so a blocked
-/// Qishui only costs its timeouts, never the lyrics.
+/// geo-blocked); it is expected to work from a China IP. On-device logs
+/// (2026-12-12) showed every endpoint answering status=200 bytes=0 in
+/// ~0.5 s — a silent rejection, not a timeout — and retrying it burned
+/// the whole 12 s automatic-chain budget. Playback therefore treats
+/// PC+Android both-empty as "Qishui unavailable": fast-abort to the next
+/// provider and circuit-break Qishui for 10 minutes. Every failure here
+/// falls back to QQ Music, then NetEase, then Kugou.
 final class QishuiLyricsRepository: LyricsRepository {
     static let shared = QishuiLyricsRepository()
 
@@ -23,6 +27,58 @@ final class QishuiLyricsRepository: LyricsRepository {
     private static let androidUA = "com.luna.music/100198030 (Linux; U; Android 15; zh_CN_#Hans; ABR-AL80; Build/V417IR;tt-ok/3.12.13.19)"
 
     private let qqFallback = QQMusicLyricsRepository.shared
+
+    /// Playback budget for the whole Qishui stage (search + seo_track).
+    /// The automatic chain's caller stops waiting at 12 s, so Qishui gets
+    /// 4 s and QQ/NetEase/Kugou keep the rest. Downloads and manual
+    /// matching are not budget-capped (no 12 s caller there).
+    private static let playbackBudget: TimeInterval = 4.0
+
+    /// How long Qishui is skipped after PC+Android both answer empty.
+    private static let emptyBodyCircuitDuration: TimeInterval = 600
+
+    /// Aborts the Qishui stage immediately (no more keyword forms) and
+    /// falls through to QQ/NetEase/Kugou.
+    private enum QishuiChainAbort: Error, CustomStringConvertible {
+        case emptyBodyCircuit
+        case budgetExceeded
+        var description: String {
+            switch self {
+            case .emptyBodyCircuit: return "Qishui empty-body circuit (PC+Android both bytes=0)"
+            case .budgetExceeded: return "Qishui playback budget exceeded"
+            }
+        }
+    }
+
+    private let circuitLock = NSLock()
+    private var emptyBodyBlockedUntil: Date?
+
+    /// Seconds left on the empty-body circuit, or nil when Qishui may run.
+    private func emptyBodyCircuitRemaining() -> Int? {
+        circuitLock.lock()
+        defer { circuitLock.unlock() }
+        guard let until = emptyBodyBlockedUntil else { return nil }
+        let remaining = until.timeIntervalSinceNow
+        if remaining <= 0 {
+            emptyBodyBlockedUntil = nil
+            return nil
+        }
+        return Int(remaining.rounded(.up))
+    }
+
+    private func tripEmptyBodyCircuit() {
+        circuitLock.lock()
+        emptyBodyBlockedUntil = Date().addingTimeInterval(Self.emptyBodyCircuitDuration)
+        circuitLock.unlock()
+        writeDebugLog("[汽水音乐] empty-body circuit tripped (PC+Android both bytes=0); skipping Qishui for \(Int(Self.emptyBodyCircuitDuration))s")
+    }
+
+    /// A well-formed search answer proves the server is talking again.
+    private func clearEmptyBodyCircuit() {
+        circuitLock.lock()
+        emptyBodyBlockedUntil = nil
+        circuitLock.unlock()
+    }
 
     private let searchSession: URLSession
     private let seoSession: URLSession
@@ -60,8 +116,11 @@ final class QishuiLyricsRepository: LyricsRepository {
     /// Synchronous fetch that honours the tweak's download gating, mirroring
     /// `MetingLyricsRepository.fetchData`. Also returns the HTTP status code
     /// (when there is one) so search attempts can log it.
-    private func fetchData(from url: URL, session: URLSession, headers: [String: String]? = nil) throws -> (data: Data, statusCode: Int?) {
+    private func fetchData(from url: URL, session: URLSession, headers: [String: String]? = nil, timeout: TimeInterval? = nil) throws -> (data: Data, statusCode: Int?) {
         var request = URLRequest(url: url)
+        if let timeout {
+            request.timeoutInterval = timeout
+        }
         if let headers = headers {
             for (key, value) in headers {
                 request.setValue(value, forHTTPHeaderField: key)
@@ -216,9 +275,15 @@ final class QishuiLyricsRepository: LyricsRepository {
     private enum SearchOutcome {
         /// Tracks found.
         case tracks([QishuiTrack])
-        /// Transport error, timeout, empty body or error payload —
-        /// worth one more attempt (next retry / endpoint / device ID).
+        /// Transport error, timeout or error payload — worth one more
+        /// attempt (next retry / endpoint / device ID).
         case retryable
+        /// Empty body (status=200 bytes=0): the silent-rejection
+        /// signature. Retrying the same endpoint never helped on device;
+        /// PC empty + Android empty aborts the Qishui stage outright.
+        case emptyBody
+        /// The playback budget for the Qishui stage ran out.
+        case budgetExceeded
         /// Well-formed answer with no tracks — retrying will not help.
         case exhausted
         /// The download was cancelled; stop the whole chain.
@@ -241,22 +306,32 @@ final class QishuiLyricsRepository: LyricsRepository {
     /// bytes, elapsed) so a user debug log shows exactly where search died.
     private func searchAttempt(
         label: String, form: String, keyword: String,
-        url: URL, headers: [String: String]? = nil
+        url: URL, headers: [String: String]? = nil, deadline: Date? = nil
     ) -> SearchOutcome {
+        if let deadline, deadline.timeIntervalSinceNow <= 0 {
+            writeDebugLog("[汽水音乐] playback budget \(Self.playbackBudget)s exceeded before \(label) form=\(form) keyword='\(keyword)'; falling through to QQ/NetEase/Kugou")
+            return .budgetExceeded
+        }
         let started = Date()
         func elapsedMs() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
         do {
-            let (data, statusCode) = try fetchData(from: url, session: searchSession, headers: headers)
+            let timeout = deadline.map { min(10, max(0.1, $0.timeIntervalSinceNow)) }
+            let (data, statusCode) = try fetchData(from: url, session: searchSession, headers: headers, timeout: timeout)
             let found = tracks(from: data)
             writeDebugLog("[汽水音乐] \(label) search form=\(form) keyword='\(keyword)' status=\(statusCode.map(String.init) ?? "-") bytes=\(data.count) tracks=\(found.count) elapsed=\(elapsedMs())ms")
-            if !found.isEmpty { return .tracks(found) }
-            // Empty body is the geo-block / flake signature — retryable.
-            if data.isEmpty { return .retryable }
+            if !found.isEmpty {
+                clearEmptyBodyCircuit()
+                return .tracks(found)
+            }
+            // Empty body is the silent-rejection signature (see header).
+            if data.isEmpty { return .emptyBody }
             writeDebugLog("[汽水音乐] \(label) search form=\(form) keyword='\(keyword)' no tracks. Body: \(String(data: data, encoding: .utf8)?.prefix(200) ?? "<non-utf8>")")
             // An error payload (status_code != 0, e.g. a risk-controlled
             // device ID) or an unparseable body may succeed on the next
             // endpoint / ID; a well-formed empty result will not.
-            return Self.isErrorBody(data) ? .retryable : .exhausted
+            if Self.isErrorBody(data) { return .retryable }
+            clearEmptyBodyCircuit()
+            return .exhausted
         } catch {
             writeDebugLog("[汽水音乐] \(label) search form=\(form) keyword='\(keyword)' failed elapsed=\(elapsedMs())ms error=\(error)")
             if (error as? URLError)?.code == .cancelled { return .cancelled }
@@ -270,26 +345,44 @@ final class QishuiLyricsRepository: LyricsRepository {
     /// shapes vary: ids may be strings or numbers, artists may be objects
     /// or plain strings.
     ///
-    /// Endpoint order per keyword form: PC → PC retry → Android (one
+    /// Endpoint order per keyword form: PC -> PC retry -> Android (one
     /// attempt per ID in androidIDPool, rotated). Retries (0.5 s apart)
-    /// only happen on transport error / timeout / empty body / error
-    /// payload; a well-formed answer with no tracks moves straight to
-    /// the next endpoint. Request budget: at most 2 PC + 3 Android = 5 search
-    /// requests per keyword form, so the whole Qishui chain (3 keyword
-    /// forms) is capped at 15 search requests, plus seo_track for a
-    /// matched track. Returns an empty list when every endpoint failed —
-    /// the caller then tries the next keyword form instead of giving up
-    /// on Qishui. Only cancellation throws.
-    private func searchTracks(_ keyword: String, form: String) throws -> [QishuiTrack] {
+    /// happen on transport error / timeout / error payload; a well-formed
+    /// answer with no tracks moves straight to the next endpoint.
+    ///
+    /// Playback fast-abort: an empty body is a silent rejection, so in
+    /// playback (`playbackPolicy`) a PC empty body skips the PC retry and
+    /// goes straight to Android, and PC empty + Android empty trips the
+    /// 10-minute circuit and throws `QishuiChainAbort` — no remaining
+    /// keyword forms are tried. Network errors/timeouts keep the retry
+    /// behaviour above, bounded by `deadline` (the 4 s Qishui stage
+    /// budget). Downloads/manual search pass no deadline and no playback
+    /// policy, keeping the old 2 PC + 3 Android = 5 requests per form.
+    /// Returns an empty list when every endpoint failed without aborting;
+    /// cancellation and chain aborts throw.
+    private func searchTracks(
+        _ keyword: String, form: String,
+        deadline: Date? = nil, playbackPolicy: Bool = false
+    ) throws -> [QishuiTrack] {
+        var pcEmptyBody = false
         if let url = pcSearchURL(keyword: keyword) {
             pcAttempts: for attempt in 1...2 {
-                switch searchAttempt(label: "PC#\(attempt)", form: form, keyword: keyword, url: url) {
+                switch searchAttempt(label: "PC#\(attempt)", form: form, keyword: keyword, url: url, deadline: deadline) {
                 case .tracks(let found):
                     return found
-                case .retryable:
+                case .emptyBody:
+                    pcEmptyBody = true
+                    // Silent rejection: a PC retry answers empty too.
+                    if playbackPolicy { break pcAttempts }
                     if attempt == 1 { Thread.sleep(forTimeInterval: 0.5) }
+                case .retryable:
+                    if attempt == 1, deadline.map({ $0.timeIntervalSinceNow > 0.5 }) ?? true {
+                        Thread.sleep(forTimeInterval: 0.5)
+                    }
                 case .exhausted:
                     break pcAttempts
+                case .budgetExceeded:
+                    throw QishuiChainAbort.budgetExceeded
                 case .cancelled:
                     throw URLError(.cancelled)
                 }
@@ -300,16 +393,28 @@ final class QishuiLyricsRepository: LyricsRepository {
             switch searchAttempt(label: "Android#\(index + 1)", form: form, keyword: keyword, url: url, headers: [
                 "User-Agent": Self.androidUA,
                 "Content-Type": "application/json; charset=UTF-8",
-            ]) {
+            ], deadline: deadline) {
             case .tracks(let found):
                 return found
-            case .retryable:
+            case .emptyBody:
+                if playbackPolicy && pcEmptyBody {
+                    writeDebugLog("[汽水音乐] fast-abort form=\(form) keyword='\(keyword)': PC+Android both empty body, skipping remaining Qishui attempts")
+                    tripEmptyBodyCircuit()
+                    throw QishuiChainAbort.emptyBodyCircuit
+                }
                 if index < Self.androidIDPool.count - 1 {
+                    Thread.sleep(forTimeInterval: 0.5)
+                }
+            case .retryable:
+                if index < Self.androidIDPool.count - 1,
+                   deadline.map({ $0.timeIntervalSinceNow > 0.5 }) ?? true {
                     Thread.sleep(forTimeInterval: 0.5)
                 }
             case .exhausted:
                 writeDebugLog("[汽水音乐] Search form=\(form) keyword='\(keyword)' exhausted all endpoints")
                 return []
+            case .budgetExceeded:
+                throw QishuiChainAbort.budgetExceeded
             case .cancelled:
                 throw URLError(.cancelled)
             }
@@ -504,7 +609,7 @@ final class QishuiLyricsRepository: LyricsRepository {
     /// Timed lyrics for one Qishui track id, via seo_track (no login).
     /// Returns the line-level DTO plus, when word timing is present, the
     /// word-timed karaoke DTO (published to the store by the caller).
-    private func seoTrackLyrics(for trackId: String) throws -> (dto: LyricsDto, karaoke: KaraokeLyricsDto?) {
+    private func seoTrackLyrics(for trackId: String, deadline: Date? = nil) throws -> (dto: LyricsDto, karaoke: KaraokeLyricsDto?) {
         var components = URLComponents(string: Self.seoTrackBase)!
         components.queryItems = [
             URLQueryItem(name: "track_id", value: trackId),
@@ -513,8 +618,13 @@ final class QishuiLyricsRepository: LyricsRepository {
         guard let url = components.url else {
             throw LyricsError.decodingError
         }
+        if let deadline, deadline.timeIntervalSinceNow <= 0 {
+            writeDebugLog("[汽水音乐] playback budget \(Self.playbackBudget)s exceeded before seo_track for \(trackId); falling through to QQ/NetEase/Kugou")
+            throw QishuiChainAbort.budgetExceeded
+        }
 
-        let (data, _) = try fetchData(from: url, session: seoSession)
+        let timeout = deadline.map { min(8, max(0.1, $0.timeIntervalSinceNow)) }
+        let (data, _) = try fetchData(from: url, session: seoSession, timeout: timeout)
         guard !data.isEmpty,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw LyricsError.decodingError
@@ -588,6 +698,16 @@ final class QishuiLyricsRepository: LyricsRepository {
     // MARK: - LyricsRepository
 
     private func qishuiLyrics(_ query: LyricsSearchQuery) throws -> LyricsDto {
+        // Playback runs under the caller's 12 s chain budget; downloads
+        // (LyricsDownloadHTTP context) have their own pacing and keep the
+        // uncapped retry behaviour.
+        let playbackPolicy = !LyricsDownloadHTTP.isDownloading
+        if playbackPolicy, let remaining = emptyBodyCircuitRemaining() {
+            writeDebugLog("[汽水音乐] empty-body circuit active (\(remaining)s left), skipping Qishui for '\(query.title)' / '\(query.primaryArtist)'")
+            throw LyricsError.noSuchSong
+        }
+        let deadline = playbackPolicy ? Date().addingTimeInterval(Self.playbackBudget) : nil
+
         let strippedTitle = query.title.strippedTrackTitle
 
         // Keyword forms, one round each: title+artist → title → artist.
@@ -606,17 +726,22 @@ final class QishuiLyricsRepository: LyricsRepository {
         for form in forms {
             let keyword = form.keyword.trimmingCharacters(in: .whitespaces)
             guard !keyword.isEmpty, seenKeywords.insert(keyword).inserted else { continue }
+            if let deadline, deadline.timeIntervalSinceNow <= 0 {
+                writeDebugLog("[汽水音乐] playback budget \(Self.playbackBudget)s exceeded before form=\(form.label) keyword='\(keyword)'; falling through to QQ/NetEase/Kugou")
+                throw QishuiChainAbort.budgetExceeded
+            }
 
-            // Only cancellation throws; every other search failure comes
-            // back as an empty list and the next form gets its round.
-            let tracks = try searchTracks(keyword, form: form.label)
+            // Cancellation and chain aborts (empty-body circuit, budget)
+            // throw; every other search failure comes back as an empty
+            // list and the next form gets its round.
+            let tracks = try searchTracks(keyword, form: form.label, deadline: deadline, playbackPolicy: playbackPolicy)
 
             guard let track = bestMatch(tracks: tracks, title: strippedTitle, artist: query.primaryArtist) else {
                 continue
             }
 
             do {
-                let (dto, karaoke) = try seoTrackLyrics(for: track.id)
+                let (dto, karaoke) = try seoTrackLyrics(for: track.id, deadline: deadline)
                 // Word-first rule: Qishui only counts as a hit with REAL
                 // word timing. A line-only seo_track result falls through
                 // to QQ/NetEase/Kugou instead of winning the chain.
@@ -646,7 +771,14 @@ final class QishuiLyricsRepository: LyricsRepository {
                     return withCover
                 }
                 return dto
+            } catch let abort as QishuiChainAbort {
+                // Budget ran out mid-stage; do not burn the next form.
+                throw abort
             } catch let error as URLError {
+                if let deadline, deadline.timeIntervalSinceNow <= 0 {
+                    writeDebugLog("[汽水音乐] playback budget \(Self.playbackBudget)s exceeded during seo_track for '\(track.name)'; falling through to QQ/NetEase/Kugou")
+                    throw QishuiChainAbort.budgetExceeded
+                }
                 // Transport failure on seo_track — likely the same block as the search.
                 throw error
             } catch {
