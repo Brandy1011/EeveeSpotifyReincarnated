@@ -133,9 +133,15 @@ struct KaraokeLyricsView: View {
         .sheet(isPresented: $showMenu) {
             // Medium detent first: lyrics stay visible above the menu
             // so background-blur/font-size drags preview live instead
-            // of behind a full-screen sheet.
-            KaraokeLyricsMenuView(options: $options)
-                .presentationDetents([.medium, .large])
+            // of behind a full-screen sheet. presentationDetents is
+            // iOS 16+; deployment target is lower, so older systems
+            // fall back to a full-screen sheet (same menu).
+            if #available(iOS 16.0, *) {
+                KaraokeLyricsMenuView(options: $options)
+                    .presentationDetents([.medium, .large])
+            } else {
+                KaraokeLyricsMenuView(options: $options)
+            }
         }
         .onChange(of: options) { newOptions in
             UserDefaults.karaokeOptions = newOptions
