@@ -14,7 +14,11 @@ struct KaraokeOptions: Codable, Hashable {
     var textAlignment: KaraokeTextAlignment = .center
     var reversedDirection = false
     var enabled = true
+    /// Non-active lyric line text blur base radius.
     var blurIntensity: Double = 1.5
+    /// Background cover blur radius in points ("..." menu 背景模糊).
+    /// Default 90 = the previously hardcoded KaraokeBackgroundView radius.
+    var backgroundBlurRadius: Double = 90
     /// Word glow strength multiplier; 0 turns the glow off.
     var glowIntensity: Double = 1.0
     /// Lyric font size multiplier (custom view "..." menu).
@@ -30,11 +34,12 @@ struct KaraokeOptions: Codable, Hashable {
     /// up earlier. Applied to word and line timing in the custom view.
     var syncOffsetSeconds: Double = 0
 
-    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, glowIntensity: Double = 1.0, fontScale: Double = 1.0, simplifyChinese: Bool = true, showTranslation: Bool = true, syncOffsetSeconds: Double = 0) {
+    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, backgroundBlurRadius: Double = 90, glowIntensity: Double = 1.0, fontScale: Double = 1.0, simplifyChinese: Bool = true, showTranslation: Bool = true, syncOffsetSeconds: Double = 0) {
         self.textAlignment = textAlignment
         self.reversedDirection = reversedDirection
         self.enabled = enabled
         self.blurIntensity = blurIntensity
+        self.backgroundBlurRadius = backgroundBlurRadius
         self.glowIntensity = glowIntensity
         self.fontScale = fontScale
         self.simplifyChinese = simplifyChinese
@@ -43,7 +48,7 @@ struct KaraokeOptions: Codable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case textAlignment, reversedDirection, enabled, blurIntensity, glowIntensity
+        case textAlignment, reversedDirection, enabled, blurIntensity, backgroundBlurRadius, glowIntensity
         case fontScale, simplifyChinese, showTranslation, syncOffsetSeconds
     }
 
@@ -54,6 +59,7 @@ struct KaraokeOptions: Codable, Hashable {
         reversedDirection = try container.decodeIfPresent(Bool.self, forKey: .reversedDirection) ?? false
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         blurIntensity = try container.decodeIfPresent(Double.self, forKey: .blurIntensity) ?? 1.5
+        backgroundBlurRadius = try container.decodeIfPresent(Double.self, forKey: .backgroundBlurRadius) ?? 90
         glowIntensity = try container.decodeIfPresent(Double.self, forKey: .glowIntensity) ?? 1.0
         fontScale = try container.decodeIfPresent(Double.self, forKey: .fontScale) ?? 1.0
         simplifyChinese = try container.decodeIfPresent(Bool.self, forKey: .simplifyChinese) ?? true

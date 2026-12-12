@@ -22,6 +22,13 @@ struct KaraokeLyricsMenuView: View {
                         step: 0.05
                     )
                     sliderRow(
+                        title: "karaoke_background_blur".localized,
+                        valueText: String(format: "%.0f", options.backgroundBlurRadius),
+                        value: $options.backgroundBlurRadius,
+                        range: 0...120,
+                        step: 5
+                    )
+                    sliderRow(
                         title: "karaoke_blur_intensity".localized,
                         valueText: String(format: "%.1f", options.blurIntensity),
                         value: $options.blurIntensity,

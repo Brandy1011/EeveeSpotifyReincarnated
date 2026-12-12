@@ -504,7 +504,8 @@ spicylyrics_template_link = "Spicy ESR template";
 karaoke_word_synced_button = "自定义歌词视图";
 debug_logging = "调试日志";
 karaoke_enabled = "自定义歌词视图";
-karaoke_blur_intensity = "模糊强度";
+karaoke_blur_intensity = "歌词模糊";
+karaoke_background_blur = "背景模糊";
 
 /* MARK: Added to match en.lproj */
 

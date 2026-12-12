@@ -26,6 +26,11 @@ struct KaraokeBackgroundView: View {
     /// (cover left, lyrics right), each sampled from the matching cover
     /// edges so the seam side blends into its own edge colors.
     var isLandscape: Bool = false
+    /// Background cover blur radius (points), from the "..." menu's
+    /// 背景模糊 slider via KaraokeOptions.backgroundBlurRadius.
+    /// Was hardcoded 90, which is why the blur slider seemed dead:
+    /// it only ever reached the non-active lyric lines.
+    var blurRadius: Double = 90
     @State private var albumArtImage: UIImage?
     /// Gradient from the cover's edge colors; warm neutrals until a cover
     /// has been sampled. Never the old dark teal placeholders.
@@ -68,7 +73,7 @@ struct KaraokeBackgroundView: View {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFill()
-                            .blur(radius: 90)
+                            .blur(radius: CGFloat(blurRadius))
                     )
                     .clipped()
                     .ignoresSafeArea()

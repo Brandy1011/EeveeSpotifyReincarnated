@@ -100,7 +100,7 @@ struct KaraokeLyricsView: View {
             // the Liquid Glass background used to replace it entirely on
             // iOS 26+ (glass over the underlying player), which is why #35
             // showed a muddy brown wash instead of the blurred cover.
-            KaraokeBackgroundView(coverLoader: coverLoader, isLandscape: isLandscape)
+            KaraokeBackgroundView(coverLoader: coverLoader, isLandscape: isLandscape, blurRadius: options.backgroundBlurRadius)
                 .frame(width: screenWidth, height: screenHeight)
                 .clipped()
             if let lyrics = model.lyrics {
