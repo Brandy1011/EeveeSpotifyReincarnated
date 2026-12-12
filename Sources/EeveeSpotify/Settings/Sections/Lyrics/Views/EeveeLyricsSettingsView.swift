@@ -47,16 +47,6 @@ struct EeveeLyricsSettingsView: View {
 
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
-                        Text("karaoke_blur_intensity".localized)
-                        Spacer()
-                        Text(String(format: "%.1f", karaokeOptions.blurIntensity))
-                            .foregroundColor(.gray)
-                    }
-                    Slider(value: $karaokeOptions.blurIntensity, in: 0...4, step: 0.1)
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
                         Text("karaoke_background_blur".localized)
                         Spacer()
                         Text(String(format: "%.0f", karaokeOptions.backgroundBlurRadius))

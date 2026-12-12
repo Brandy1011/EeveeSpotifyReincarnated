@@ -14,7 +14,9 @@ struct KaraokeOptions: Codable, Hashable {
     var textAlignment: KaraokeTextAlignment = .center
     var reversedDirection = false
     var enabled = true
-    /// Non-active lyric line text blur base radius.
+    /// Removed feature (lyric line text blur, deleted 2026-12-12):
+    /// kept only so settings saved by older builds still decode;
+    /// nothing reads it and no UI exposes it.
     var blurIntensity: Double = 1.5
     /// Background cover blur radius in points ("..." menu 背景模糊).
     /// Default 90 = the previously hardcoded KaraokeBackgroundView radius.

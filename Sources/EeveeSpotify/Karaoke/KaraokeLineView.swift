@@ -21,16 +21,14 @@ struct KaraokeLineView: View {
     let currentMs: Int
     let isActiveLine: Bool
     /// Lines away from the active line (0 = active; large when there is no
-    /// active line). Inactive lines get dimmer and blurrier the further
-    /// they are from the current line — the LyricsNow look.
+    /// active line). Inactive lines get dimmer the further they are
+    /// from the current line. (Text blur removed 2026-12-12 at
+    /// Brandy's request — opacity/scale alone mark the active line.)
     let distanceFromActive: Int
     let availableWidth: CGFloat
     let alignment: HorizontalAlignment
     /// User lyric-size multiplier from the "..." menu (1 = default).
     var fontScale: Double = 1.0
-    /// User blur setting from the "..." menu, passed in so slider
-    /// changes re-render live instead of reading UserDefaults here.
-    var blurIntensity: Double = 1.5
     /// Chinese translation of this line, shown as a small line under
     /// the active line only (nil / menu toggle off = not shown).
     var translation: String? = nil
@@ -43,12 +41,6 @@ struct KaraokeLineView: View {
         if isActiveLine { return 1.0 }
         // ~0.55 adjacent, fading to ~0.40 further away.
         return max(0.40, 0.55 - Double(max(0, distanceFromActive - 1)) * 0.07)
-    }
-
-    private var blurRadius: CGFloat {
-        if isActiveLine { return 0 }
-        // The user's blur setting as the base, +2 per line away, capped.
-        return min(9, CGFloat(blurIntensity) + CGFloat(distanceFromActive) * 2.0)
     }
 
     /// CJK lines wrap between characters with no inter-character gap
@@ -83,7 +75,6 @@ struct KaraokeLineView: View {
         }
         .frame(width: availableWidth)
         .opacity(lineOpacity)
-        .blur(radius: blurRadius)
         .scaleEffect(isActiveLine ? 1.0 : 0.97, anchor: .center)
         .animation(.easeOut(duration: 0.35), value: isActiveLine)
         // Mirrors word/row order for RTL lines; the fill gradient is flipped separately below.

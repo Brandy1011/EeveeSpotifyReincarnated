@@ -131,7 +131,11 @@ struct KaraokeLyricsView: View {
         .onChange(of: model.lyrics?.coverArtURL) { _ in loadCover() }
         .onReceive(headerTimer) { _ in refreshHeader(); refreshControlStates() }
         .sheet(isPresented: $showMenu) {
+            // Medium detent first: lyrics stay visible above the menu
+            // so background-blur/font-size drags preview live instead
+            // of behind a full-screen sheet.
             KaraokeLyricsMenuView(options: $options)
+                .presentationDetents([.medium, .large])
         }
         .onChange(of: options) { newOptions in
             UserDefaults.karaokeOptions = newOptions
@@ -742,12 +746,11 @@ private struct KaraokeScrollingLines: View {
                         // e.g. first open before the player observer has
                         // reported a position, or the intro before the
                         // first line): do NOT push every line to max
-                        // blur/dim. The old 999 sentinel made all lines
-                        // blur-9 at 0.40 opacity, which on the light
+                        // dim. The old 999 sentinel made all lines
+                        // 0.40 opacity, which on the light
                         // blurred-cover background is effectively
                         // invisible — the "no lyrics on first open"
-                        // report. Treat them as adjacent lines instead,
-                        // as #35 did (mild blur, readable).
+                        // report. Treat them as adjacent lines instead.
                         let distance = activeLineIndex.map { abs(index - $0) } ?? 1
                         KaraokeLineView(
                             layout: layout,
@@ -757,7 +760,6 @@ private struct KaraokeScrollingLines: View {
                             availableWidth: max(0, contentWidth - horizontalPadding * 2),
                             alignment: alignment,
                             fontScale: options.fontScale,
-                            blurIntensity: options.blurIntensity,
                             translation: options.showTranslation && index < lyrics.lines.count
                                 ? lyrics.lines[index].translation
                                 : nil

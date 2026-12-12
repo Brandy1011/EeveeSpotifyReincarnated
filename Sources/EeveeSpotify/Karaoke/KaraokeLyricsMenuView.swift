@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The "..." menu of the custom lyrics view (Brandy 2026-12-12):
-/// lyric size, blur, 繁转简， translation, sync offset and manual
+/// lyric size, background blur, 繁转简， translation, sync offset and manual
 /// match — reachable without leaving the lyrics. Edits bind straight
 /// to the view's live KaraokeOptions, which persists on change and
 /// re-renders the lyrics behind the sheet.
@@ -27,13 +27,6 @@ struct KaraokeLyricsMenuView: View {
                         value: $options.backgroundBlurRadius,
                         range: 0...120,
                         step: 5
-                    )
-                    sliderRow(
-                        title: "karaoke_blur_intensity".localized,
-                        valueText: String(format: "%.1f", options.blurIntensity),
-                        value: $options.blurIntensity,
-                        range: 0...4,
-                        step: 0.1
                     )
                     sliderRow(
                         title: "karaoke_glow_intensity".localized,
