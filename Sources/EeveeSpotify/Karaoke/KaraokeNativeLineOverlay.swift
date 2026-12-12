@@ -40,7 +40,8 @@ struct KaraokeNativeLineView: View {
                 availableWidth: width,
                 alignment: .leading,
                 fontScale: 1.0,
-                baseFontSize: fontSize
+                baseFontSize: fontSize,
+                glowIntensity: UserDefaults.karaokeOptions.glowIntensity
             )
         }
         .frame(width: width, alignment: .leading)

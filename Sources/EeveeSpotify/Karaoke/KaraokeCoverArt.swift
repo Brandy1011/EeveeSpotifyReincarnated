@@ -42,6 +42,9 @@ final class KaraokeCoverArtLoader: ObservableObject {
         if trackId != currentTrackId {
             writeDebugLog("[Karaoke] cover reload for track \(trackId ?? "nil") (url: \(url ?? "nil"))")
         }
+        if let url, url != currentURLString {
+            writeDebugLog("[Karaoke] cover updated from provider URL for track \(trackId ?? "nil"): \(url)")
+        }
         currentURLString = url
         currentTrackId = trackId
         task?.cancel()
@@ -86,6 +89,7 @@ final class KaraokeCoverArtLoader: ObservableObject {
             guard let self, self.currentURLString == urlString, self.currentTrackId == trackId else { return }
             if let located {
                 self.image = located
+                writeDebugLog("[Karaoke] cover updated from Now Playing artwork for track \(trackId ?? "nil") (\(Int(located.size.width))x\(Int(located.size.height)))")
             } else {
                 writeDebugLog("[Karaoke] no cover from provider URL or Now Playing — placeholder background")
             }

@@ -37,6 +37,11 @@ struct KaraokeLineView: View {
     var blurIntensity: Double = 0.7
     /// User inactive-line opacity setting (adjacent line value).
     var inactiveOpacity: Double = 0.5
+    /// User glow-intensity setting, passed in like blur/opacity so the
+    /// custom view's live @State options drive it (the header glow
+    /// reads the same state). Reading UserDefaults inside every word
+    /// view instead meant the line glow and header glow could disagree.
+    var glowIntensity: Double = 1.0
     /// Chinese translation of this line, shown as a small line under
     /// the active line only (nil / menu toggle off = not shown).
     var translation: String? = nil
@@ -90,7 +95,7 @@ struct KaraokeLineView: View {
         // on one row and get clipped at the right edge (the #36 cut).
         KaraokeFlowLayout(spacing: hasCJK ? 0 : 8, alignment: alignment, maxWidth: availableWidth) {
             ForEach(Array(layout.words.enumerated()), id: \.offset) { _, word in
-                KaraokeWordView(syllables: word, currentMs: currentMs, isActiveLine: isActiveLine, isRTL: layout.isRTL, fontSize: fontSize, isCJK: hasCJK)
+                KaraokeWordView(syllables: word, currentMs: currentMs, isActiveLine: isActiveLine, isRTL: layout.isRTL, fontSize: fontSize, isCJK: hasCJK, glowIntensity: glowIntensity)
             }
         }
         .frame(width: availableWidth)
@@ -112,6 +117,7 @@ private struct KaraokeWordView: View {
     let isRTL: Bool
     let fontSize: CGFloat
     let isCJK: Bool
+    var glowIntensity: Double = 1.0
 
     private var wordStartMs: Int { syllables.first?.startMs ?? 0 }
     private var wordEndMs: Int { syllables.last?.endMs ?? wordStartMs }
@@ -127,21 +133,25 @@ private struct KaraokeWordView: View {
     private var scale: Double { KaraokeAnimationCurve.wordScale.value(at: wordProgress) }
     private var yOffsetFraction: Double { KaraokeAnimationCurve.yOffset.value(at: wordProgress) }
 
-    /// Two-tier glow (after LyricGlow's floating mode): the word being
-    /// sung glows at full strength along the curve, and words already
-    /// sung on the active line keep a weaker glow instead of going dark,
-    /// so the whole sung part of the line stays lit. The floor ramps in
-    /// with wordProgress so it meets the curve's fade-out without a jump.
-    /// CJK glows less: per-character word views sit edge to edge, so
-    /// neighbouring halos overlap and blur together sooner.
+    /// Active-line glow at full strength, matching the header
+    /// title/artist glow and the native single line (both render at
+    /// glow = 1). The old two-tier floor (0.25 CJK / 0.35 otherwise
+    /// once sung) left a fully-sung current line at 0.55 * 0.25 =
+    /// 0.14 halo opacity and ~2.9pt radius at 38pt — invisible on the
+    /// light blurred-cover background, so the custom view's current
+    /// line looked plain white with no blue halo while the header
+    /// above it glowed (Brandy 2026-12-12). The floor now ramps in
+    /// over the curve's own 0...0.15 rise and stays at 1, so sung
+    /// words keep the same halo as the word being sung; unsung words
+    /// (progress 0) still have none.
     private var glow: Double {
         let curveGlow = KaraokeAnimationCurve.glow.value(at: wordProgress)
         guard isActiveLine else { return curveGlow }
-        let sungFloor = isCJK ? 0.25 : 0.35
-        return max(curveGlow, sungFloor * wordProgress)
+        let sungFloor = min(1, wordProgress / 0.15)
+        return max(curveGlow, sungFloor)
     }
 
-    private var glowSetting: Double { max(0, UserDefaults.karaokeOptions.glowIntensity) }
+    private var glowSetting: Double { max(0, glowIntensity) }
 
     /// Light-blue halo, opacity capped at 0.55 (LyricGlow's floating
     /// value) times the user's glow setting.

@@ -439,6 +439,60 @@ func prefetchLyricsIfNeeded(trackId: String) {
     }
 }
 
+// Store keys with a Now Playing title/artist fetch in flight, so the
+// custom view's 2s retry doesn't stack duplicate chain runs.
+private let nowPlayingFetchLock = NSLock()
+private var nowPlayingFetchesInFlight: Set<String> = []
+
+/// Runs the automatic chain (Qishui -> QQ -> NetEase -> Kugou) on an
+/// explicit title/artist and publishes the result to KaraokeLyricsStore
+/// under `storeKey`. For the custom lyrics view following a track
+/// change it detected via MPNowPlayingInfoCenter when neither the
+/// player observer nor statefulPlayer reported the new track id
+/// (redesign-94: header moved to the next song, cover/lyrics didn't).
+/// The id-keyed fetch can't serve this: its metadata resolution
+/// rightly refuses Now Playing metadata for an unconfirmed id, and a
+/// synthetic key is not a Spotify id the Web API could resolve.
+/// Manual-match overrides are keyed by real track id, so they don't
+/// apply here; once the real id arrives the normal fetch (with the
+/// override) takes over. Nothing is saved to the offline store under
+/// a synthetic key.
+func fetchLyricsForNowPlaying(title: String, artist: String, storeKey: String) {
+    guard UserDefaults.lyricsSource.isReplacingLyrics,
+          !title.isEmpty, !artist.isEmpty, !storeKey.isEmpty else { return }
+    nowPlayingFetchLock.lock()
+    guard !nowPlayingFetchesInFlight.contains(storeKey) else {
+        nowPlayingFetchLock.unlock()
+        writeDebugLog("[Lyrics] nowplaying fetch already in flight for \(title) / \(artist) (key \(storeKey))")
+        return
+    }
+    nowPlayingFetchesInFlight.insert(storeKey)
+    nowPlayingFetchLock.unlock()
+
+    writeDebugLog("[Lyrics] nowplaying fetch triggered: \(title) / \(artist) (key \(storeKey))")
+    DispatchQueue.global(qos: .userInitiated).async {
+        defer {
+            nowPlayingFetchLock.lock()
+            nowPlayingFetchesInFlight.remove(storeKey)
+            nowPlayingFetchLock.unlock()
+        }
+        let searchQuery = LyricsSearchQuery(title: title, primaryArtist: artist, spotifyTrackId: storeKey)
+        let karaokeMark = KaraokeLyricsStore.shared.mark()
+        defer { KaraokeLyricsStore.shared.settle(trackId: storeKey, since: karaokeMark) }
+        do {
+            let lyricsDto = try QishuiLyricsRepository.shared.getLyrics(searchQuery, options: UserDefaults.lyricsOptions)
+            let source = LyricsSource.fromProviderCredit(lyricsDto.providerCredit)
+            // Word-timed providers publish to the store during the
+            // fetch; line-only results need the line-synced publish.
+            publishLineSyncedKaraokeLyrics(lyricsDto, trackId: storeKey, source: source, since: karaokeMark)
+            TranslationSupplement.scheduleIfNeeded(trackId: storeKey, title: title, artist: artist)
+            writeDebugLog("[Lyrics] nowplaying fetch complete: \(title) / \(artist), \(source.description), \(lyricsDto.lines.count) lines (key \(storeKey))")
+        } catch {
+            writeDebugLog("[Lyrics] nowplaying fetch failed: \(title) / \(artist): \(error) (key \(storeKey))")
+        }
+    }
+}
+
 /// Manual-match pick/clear: re-run the fetch for the playing track NOW
 /// and publish the result, instead of only persisting the override and
 /// waiting for Spotify to ask again (it caches lyrics per track, so the
