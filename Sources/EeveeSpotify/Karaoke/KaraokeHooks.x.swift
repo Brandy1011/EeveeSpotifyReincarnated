@@ -236,6 +236,7 @@ final class KaraokePlayerSweep {
     private var lastGuardState = ""
     private var lastDiscovery: CFTimeInterval = 0
     private var lastDiscoveryLog = ""
+    private var lastClaimModeLog = ""
 
     // One claimed preview label: what Spotify had there before we
     // replaced it (restored when our chain has no hit or replacement
@@ -268,9 +269,13 @@ final class KaraokePlayerSweep {
         // re-validated every scan and dropped when they stop
         // looking like the single-line preview.
         let discovered: Bool
-        init(_ view: UIView, discovered: Bool) {
+        // Discovery penalty score (lower = more preview-like);
+        // tick claims the best-scoring discovered container.
+        var score: Int
+        init(_ view: UIView, discovered: Bool, score: Int = 0) {
             self.view = view
             self.discovered = discovered
+            self.score = score
         }
     }
 
@@ -286,11 +291,13 @@ final class KaraokePlayerSweep {
         }
     }
 
-    func register(_ view: UIView, discovered: Bool = false) {
+    func register(_ view: UIView, discovered: Bool = false, score: Int = 0) {
         let add = {
             self.views.removeAll { $0.view == nil }
-            if !self.views.contains(where: { $0.view === view }) {
-                self.views.append(WeakView(view, discovered: discovered))
+            if let existing = self.views.first(where: { $0.view === view }) {
+                existing.score = score
+            } else {
+                self.views.append(WeakView(view, discovered: discovered, score: score))
                 let windowFrame = view.convert(view.bounds, to: nil)
                 writeDebugLog("[Karaoke] player sweep registered \(discovered ? "discovered" : "canvas") view \(type(of: view)) windowFrame \(windowFrame) labels \(self.labels(in: view).count)")
             }
@@ -309,18 +316,21 @@ final class KaraokePlayerSweep {
     // scan (Lyrics class, width > 100, 1-3 labels) registered
     // every line and the sweep rewrote each one to the current
     // line — the whole card became the same line repeated.
-    // A preview container is therefore required to look like ONE
-    // line above the title, not a list row:
-    // - 1-2 labels, container height <= 64pt, label font <= 27pt
-    // - centre in the upper 3/4 of the screen (preview sits above
-    //   the title; the card is below the controls)
-    // - not a cell/card class, no cell/collection/table/card
-    //   ancestor, no scroll view or button inside
-    // - not part of a vertical stack of >= 3 similar containers
-    //   (the card lines are evenly stacked; the preview is alone)
-    // Even then tick() claims at most ONE discovered container,
-    // and only when no Canvas preview is visible, so a heuristic
-    // miss can touch at most one stray label, never the card.
+    // fc32429 then hard-rejected on height/font/labels/ancestor/
+    // button guesses and the plain-cover preview stopped being
+    // claimed at all (user screenshot redesign-87: single line
+    // flat white, card fine) — one of those guesses does not
+    // hold for the real preview container. So only traits that
+    // cannot be one preview line hard-reject (0 or 4+ labels,
+    // narrow, offscreen, centre below the upper 3/4, page-tall,
+    // huge font); everything else is a penalty score and tick()
+    // claims the single best-scoring discovered container.
+    // The card stays safe on the structural defenses, not the
+    // guesses: its lines form a vertical stack of >= 3 similar
+    // containers (rejected as a group), and at most ONE
+    // discovered container is ever claimed, only when no Canvas
+    // preview is visible — a heuristic miss can touch at most
+    // one stray label, never the whole card.
     private func discoverViews() {
         let now = CACurrentMediaTime()
         guard now - lastDiscovery >= 1 else { return }
@@ -345,26 +355,33 @@ final class KaraokePlayerSweep {
                 other !== candidate && other.isDescendant(of: candidate)
             }
         }
-        var accepted: [UIView] = []
+        // Assess each candidate: hard rejection only for traits
+        // that cannot be one preview line; the rest is a penalty
+        // score (see the comment above discoverViews).
+        var scored: [(view: UIView, score: Int, penalties: String)] = []
         var rejected: [(view: UIView, reason: String)] = []
         for candidate in innermost {
-            if let reason = discoveryRejection(candidate, window: window) {
+            let assessment = discoveryAssessment(candidate, window: window)
+            if let reason = assessment.hardReason {
                 rejected.append((candidate, reason))
             } else {
-                accepted.append(candidate)
+                scored.append((candidate, assessment.score, assessment.penalties))
             }
         }
-        // Stacked-list rejection: group accepted containers that
-        // sit directly under each other at similar x/width; a
-        // group of 3+ is the lyrics card's lines, not a preview.
-        let sorted = accepted.sorted {
-            $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY
+        // Stacked-list rejection: group candidates that sit
+        // directly under each other at similar x/width; a group
+        // of 3+ is the lyrics card's lines, not a preview. This
+        // runs on the whole scored pool, so card lines are
+        // dropped as a group whatever their individual scores.
+        let sorted = scored.sorted {
+            $0.view.convert($0.view.bounds, to: nil).minY
+                < $1.view.convert($1.view.bounds, to: nil).minY
         }
-        var clusters: [[UIView]] = []
+        var clusters: [[(view: UIView, score: Int, penalties: String)]] = []
         for candidate in sorted {
-            let frame = candidate.convert(candidate.bounds, to: nil)
+            let frame = candidate.view.convert(candidate.view.bounds, to: nil)
             if var last = clusters.last, let previous = last.last {
-                let previousFrame = previous.convert(previous.bounds, to: nil)
+                let previousFrame = previous.view.convert(previous.view.bounds, to: nil)
                 if frame.minY - previousFrame.maxY < 80,
                    abs(frame.minX - previousFrame.minX) < 24,
                    abs(frame.width - previousFrame.width) < 40 {
@@ -375,69 +392,113 @@ final class KaraokePlayerSweep {
             }
             clusters.append([candidate])
         }
-        accepted = []
+        var accepted: [(view: UIView, score: Int, penalties: String)] = []
         for cluster in clusters {
             if cluster.count >= 3 {
                 for candidate in cluster {
-                    rejected.append((candidate, "stacked-list(\(cluster.count))"))
+                    rejected.append((candidate.view, "stacked-list(\(cluster.count))"))
                 }
             } else {
                 accepted.append(contentsOf: cluster)
             }
         }
-        // Log accepted containers and rejection reasons whenever
-        // the picture changes (class/reason signature, so plain
-        // scrolling does not spam the log).
-        let signature = accepted.map { String(describing: type(of: $0)) }.joined(separator: ",")
+        // A lone candidate still needs to look more like a
+        // preview than a card row; beyond this score it is left
+        // alone (native line stays Spotify's, card untouched).
+        accepted = accepted.filter { candidate in
+            if candidate.score > 6 {
+                rejected.append((candidate.view,
+                                 "score=\(candidate.score)[\(candidate.penalties)]"))
+                return false
+            }
+            return true
+        }
+        accepted.sort {
+            ($0.score, $0.view.convert($0.view.bounds, to: nil).minY)
+                < ($1.score, $1.view.convert($1.view.bounds, to: nil).minY)
+        }
+        // Log accepted containers (with score/penalties) and
+        // rejection reasons whenever the picture changes
+        // (class/reason signature, so plain scrolling does not
+        // spam the log).
+        let signature = accepted.map {
+            "\(type(of: $0.view)):\($0.score)[\($0.penalties)]"
+        }.joined(separator: ",")
             + "|" + rejected.map { "\(type(of: $0.view)):\($0.reason)" }.sorted().joined(separator: ",")
         if signature != lastDiscoveryLog, !accepted.isEmpty || !rejected.isEmpty {
             lastDiscoveryLog = signature
             let acceptedText = accepted.map {
-                "\(type(of: $0)) frame \($0.convert($0.bounds, to: nil)) labels \(labels(in: $0).count)"
+                "\(type(of: $0.view)) frame \($0.view.convert($0.view.bounds, to: nil)) labels \(labels(in: $0.view).count) score \($0.score)[\($0.penalties)]"
             }.joined(separator: ", ")
             let rejectedText = rejected.map {
                 "\(type(of: $0.view)) frame \($0.view.convert($0.view.bounds, to: nil)) labels \(labels(in: $0.view).count) rejected \($0.reason)"
             }.joined(separator: ", ")
             writeDebugLog("[Karaoke] player sweep discovery: accepted [\(acceptedText)] rejected [\(rejectedText)]")
         }
-        syncDiscovered(accepted)
+        syncDiscovered(accepted.map { ($0.view, $0.score) })
     }
 
-    // Why a Lyrics container is not the single-line preview, or
-    // nil when it passes every check.
-    private func discoveryRejection(_ view: UIView, window: UIWindow) -> String? {
-        let name = String(describing: type(of: view))
-        if name.contains("Cell") || name.contains("Card") {
-            return "cell/card-class"
-        }
+    // Assess a Lyrics container as the single-line preview.
+    // hardReason: cannot be one preview line at all. Otherwise a
+    // penalty score — every fc32429 hard check that may have
+    // misfired on the real preview (tall two-line-capable
+    // container, larger font, a tap button over the line, a
+    // cell/collection or card-named ancestor in the Now Playing
+    // hierarchy) only makes the container less preferred, and
+    // the penalties string says exactly which traits it has.
+    private func discoveryAssessment(_ view: UIView, window: UIWindow)
+        -> (hardReason: String?, score: Int, penalties: String) {
         let viewLabels = labels(in: view)
-        if !(1...2).contains(viewLabels.count) {
-            return "labels=\(viewLabels.count)"
+        if !(1...3).contains(viewLabels.count) {
+            return ("labels=\(viewLabels.count)", 0, "")
         }
         if view.bounds.width <= 100 {
-            return "width=\(Int(view.bounds.width))"
+            return ("width=\(Int(view.bounds.width))", 0, "")
         }
-        if view.bounds.height > 64 {
-            return "height=\(Int(view.bounds.height))"
+        if view.bounds.height > 160 {
+            return ("height=\(Int(view.bounds.height))", 0, "")
         }
-        if let fontSize = viewLabels.compactMap({ $0.font?.pointSize }).max(),
-           fontSize > 27 {
-            return "font=\(Int(fontSize))"
+        let maxFont = viewLabels.compactMap({ $0.font?.pointSize }).max() ?? 0
+        if maxFont > 40 {
+            return ("font=\(Int(maxFont))", 0, "")
         }
         let frame = view.convert(view.bounds, to: nil)
         if frame.maxY <= 0 || frame.minY >= window.bounds.height {
-            return "offscreen"
+            return ("offscreen", 0, "")
         }
         if frame.midY > window.bounds.height * 0.75 {
-            return "lower-screen"
+            return ("lower-screen", 0, "")
         }
-        // The card's lines live in cells inside a collection/table
-        // under a card container; the preview does not.
+        var score = 0
+        var penalties: [String] = []
+        if view.bounds.height > 64 {
+            score += 2
+            penalties.append("height=\(Int(view.bounds.height))")
+        }
+        if maxFont > 27 {
+            score += 2
+            penalties.append("font=\(Int(maxFont))")
+        }
+        if viewLabels.count == 3 {
+            score += 1
+            penalties.append("labels=3")
+        }
+        if frame.midY > window.bounds.height * 0.5 {
+            score += 2
+            penalties.append("lower-half")
+        }
+        let name = String(describing: type(of: view))
+        if name.contains("Cell") || name.contains("Card") {
+            score += 3
+            penalties.append("cell/card-class")
+        }
         var ancestor = view.superview
+        var sawCellAncestor = false
+        var sawCardAncestor = false
         while let current = ancestor {
             if current is UICollectionViewCell || current is UITableViewCell
                 || current is UICollectionView || current is UITableView {
-                return "cell/collection-ancestor"
+                sawCellAncestor = true
             }
             let ancestorName = String(describing: type(of: current))
             if ancestorName.contains("LyricsCard")
@@ -445,12 +506,18 @@ final class KaraokePlayerSweep {
                 || ancestorName.contains("LyricsList")
                 || ancestorName.contains("LyricsPage")
                 || ancestorName.contains("LyricsCollection") {
-                return "card-ancestor(\(ancestorName))"
+                sawCardAncestor = true
             }
             ancestor = current.superview
         }
-        // A container wrapping a scrollable list or the card's
-        // share/expand buttons is not a one-line preview.
+        if sawCellAncestor {
+            score += 3
+            penalties.append("cell/collection-ancestor")
+        }
+        if sawCardAncestor {
+            score += 3
+            penalties.append("card-ancestor")
+        }
         func containsListOrButton(_ view: UIView) -> Bool {
             for subview in view.subviews {
                 if subview is UIScrollView || subview is UIButton {
@@ -461,19 +528,20 @@ final class KaraokePlayerSweep {
             return false
         }
         if containsListOrButton(view) {
-            return "contains-scroll/button"
+            score += 2
+            penalties.append("contains-scroll/button")
         }
-        return nil
+        return (nil, score, penalties.joined(separator: "+"))
     }
 
     // Reconcile registered discovery views with the latest scan:
     // views that no longer pass (scrolled into the card area,
     // turned out to be card lines) are dropped and any label
     // claimed inside them is handed back untouched.
-    private func syncDiscovered(_ accepted: [UIView]) {
+    private func syncDiscovered(_ accepted: [(view: UIView, score: Int)]) {
         let stale = views.filter { entry in
             entry.discovered && !(entry.view.map { view in
-                accepted.contains { $0 === view }
+                accepted.contains { $0.view === view }
             } ?? false)
         }
         if !stale.isEmpty {
@@ -489,7 +557,9 @@ final class KaraokePlayerSweep {
                 }
             }
         }
-        for view in accepted { register(view, discovered: true) }
+        for entry in accepted {
+            register(entry.view, discovered: true, score: entry.score)
+        }
     }
 
     private func labels(in view: UIView) -> [UILabel] {
@@ -587,6 +657,14 @@ final class KaraokePlayerSweep {
         return true
     }
 
+    private func logClaimMode(_ mode: String, trackId: String,
+                              line: KaraokeLineDto, lyrics: KaraokeLyricsDto) {
+        let entry = "\(mode)|\(trackId)|\(line.startMs)"
+        guard entry != lastClaimModeLog else { return }
+        lastClaimModeLog = entry
+        writeDebugLog("[Karaoke] native line claim mode=\(mode) syllables=\(line.syllables.count) provider=\(lyrics.providerName ?? "?")")
+    }
+
     private func tick() {
         views.removeAll { $0.view == nil }
         claims = claims.filter { $0.value.label != nil }
@@ -646,17 +724,18 @@ final class KaraokePlayerSweep {
         })
 
         // Claim at most one preview: visible Canvas containers
-        // win; otherwise only the topmost discovered container.
-        // Never sweep every discovered container — that is what
-        // rewrote every lyrics-card line to the current line.
+        // win; otherwise only the best-scoring discovered
+        // container (topmost on a tie). Never sweep every
+        // discovered container — that is what rewrote every
+        // lyrics-card line to the current line.
         let visible = views.filter { entry in
             guard let view = entry.view else { return false }
             return view.window != nil && !view.isHidden && view.alpha > 0.01
         }
         let canvasViews = visible.filter { !$0.discovered }
         let discoveredViews = visible.filter { $0.discovered }.sorted {
-            ($0.view?.convert($0.view?.bounds ?? .zero, to: nil).minY ?? 0)
-                < ($1.view?.convert($1.view?.bounds ?? .zero, to: nil).minY ?? 0)
+            ($0.score, $0.view?.convert($0.view?.bounds ?? .zero, to: nil).minY ?? 0)
+                < ($1.score, $1.view?.convert($1.view?.bounds ?? .zero, to: nil).minY ?? 0)
         }
         let activeViews = canvasViews.isEmpty
             ? Array(discoveredViews.prefix(1)) : canvasViews
@@ -722,8 +801,15 @@ final class KaraokePlayerSweep {
                line.syllables.count > 1,
                applyOverlay(label: label, key: key, line: line,
                             lyrics: lyrics, targetText: targetText) {
+                logClaimMode("overlay", trackId: trackId, line: line, lyrics: lyrics)
                 continue
             }
+            // Flat-white single line with no fill means one of:
+            // line-only DTO (syllables=1, plain by design),
+            // overlay unmountable, or the preview was never
+            // claimed (no claim-mode log at all). Say which.
+            logClaimMode(line.syllables.count > 1 ? "stepwise" : "line-only",
+                         trackId: trackId, line: line, lyrics: lyrics)
             if claims[key]?.overlayController != nil {
                 claims[key]?.overlayController?.view.removeFromSuperview()
                 claims[key]?.overlayController = nil
