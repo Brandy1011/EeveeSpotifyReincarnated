@@ -1,5 +1,6 @@
 import Foundation
 import CommonCrypto
+import Compression
 
 /// Normalize Chinese text for lyrics matching: convert Traditional to
 /// Simplified, so a Traditional query (e.g. 蘭亭序 / 周杰倫 from Spotify)
@@ -152,6 +153,23 @@ class MetingLyricsRepository: LyricsRepository {
         var request = URLRequest(url: url)
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
+        }
+        return try perform(request)
+    }
+
+    /// Synchronous GET with extra headers and a stage deadline: the
+    /// request timeout is clamped to the remaining budget so a slow
+    /// stage cannot drag the whole chain past its total budget.
+    /// A nil deadline (downloads) keeps the session timeout.
+    func fetchData(from url: URL, headers: [String: String], deadline: Date?) throws -> Data {
+        var request = URLRequest(url: url)
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        if let deadline {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw LyricsError.noSuchSong }
+            request.timeoutInterval = remaining
         }
         return try perform(request)
     }
@@ -874,30 +892,33 @@ final class NetEaseLyricsRepository: MetingLyricsRepository {
     }
 
     /// Word-first chain with a stashed line-only fallback (Qishui
-    /// 整行兜底, Brandy 2026-12-12): NetEase YRC word timing still wins;
-    /// with no word timing anywhere, the stash serves ahead of Kugou
-    /// line lyrics. The stash is line-timed only — the caller publishes
-    /// it via lineSynced, no word timing is synthesized.
+    /// 整行兜底, Brandy 2026-12-12): NetEase YRC word timing wins,
+    /// then Kugou KRC word timing; with no word timing anywhere, the
+    /// stash serves ahead of Kugou line lyrics. The stash is
+    /// line-timed only — the caller publishes it via lineSynced, no
+    /// word timing is synthesized.
     func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions, lineFallback: LyricsDto?) throws -> LyricsDto {
         do {
             return try directGetLyrics(query, options: options)
         } catch LyricsError.noSuchSong {
-            if let lineFallback {
-                writeDebugLog("[汽水音乐] No word timing from QQ/NetEase for '\(query.title)' / '\(query.primaryArtist)'; using stashed Qishui line lyrics as 整行兜底 (\(lineFallback.lines.count) lines) ahead of 酷狗音乐")
-                return lineFallback
-            }
-            writeDebugLog("[网易云音乐] No NetEase match for '\(query.title)' / '\(query.primaryArtist)', falling back to 酷狗音乐")
-            return try KugouLyricsRepository.shared.getLyrics(query, options: options)
+            // Kugou KRC word timing still beats the stash; Kugou
+            // applies the stash ahead of its own line lyrics.
+            writeDebugLog("[网易云音乐] No NetEase YRC for '\(query.title)' / '\(query.primaryArtist)', falling back to 酷狗音乐 KRC")
+            return try KugouLyricsRepository.shared.getLyrics(query, options: options, lineFallback: lineFallback)
         }
     }
 }
 
 /// Kugou Music lyrics + cover art. The last provider in the fixed chain;
-/// a miss here is a miss overall. Direct Kugou endpoints first (search ->
-/// lyric candidates -> LRC download, all from the phone); the public
-/// Meting API stays only as a fallback if direct Kugou fails, so the
-/// chain never loses its last resort. Manual match keeps using Meting
-/// candidates/ids (inherited), which are known to work.
+/// a miss here is a miss overall. Word timing first (Brandy 2026-12-12:
+/// 四个逐字): lyric candidates come straight from `krcs.kugou.com/search`
+/// (the old song search on `mobilecdn.kugou.com` dies on a CDN
+/// certificate mismatch on-device), then `lyrics.kugou.com/download`
+/// with fmt=krc gives REAL word timing after the krc1 XOR + zlib
+/// decode. Degradation is stepwise and logged: KRC word -> same
+/// candidate LRC line -> public Meting line, so the chain never loses
+/// its last resort. Manual match keeps using Meting candidates/ids
+/// (inherited), which are known to work.
 final class KugouLyricsRepository: MetingLyricsRepository {
     static let shared = KugouLyricsRepository()
 
@@ -909,145 +930,419 @@ final class KugouLyricsRepository: MetingLyricsRepository {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
     ]
 
-    private struct KugouSong {
-        var name: String
+    /// Playback budget for the whole Kugou stage (candidate search +
+    /// KRC download + possible LRC download). The chain's total budget
+    /// is 12 s and Qishui/QQ/NetEase already spent part of it; without
+    /// a stage cap, two sequential downloads could push the result
+    /// past the point where Spotify's own lyrics take over. Downloads
+    /// are not capped (no 12 s caller), mirroring the Qishui stage.
+    private static let playbackBudget: TimeInterval = 6
+
+    /// One lyric candidate from `krcs.kugou.com/search`. Field names
+    /// are parsed defensively (song/singer vs songname/singername,
+    /// duration in ms vs seconds): the exact candidate shape is
+    /// unconfirmed on-device, so the first candidate's raw keys are
+    /// logged for diagnosis.
+    private struct KugouCandidate {
+        var id: String
+        var accessKey: String
+        var song: String
         var singer: String
-        var hash: String
-        var durationSeconds: Int
+        var durationMs: Int
         var coverURL: String?
     }
 
-    private func directSearch(_ keyword: String) throws -> [KugouSong] {
-        var components = URLComponents(string: "https://mobilecdn.kugou.com/api/v3/search/song")!
+    private func stringField(_ item: [String: Any], _ keys: [String]) -> String? {
+        for key in keys {
+            if let value = item[key] as? String, !value.isEmpty { return value }
+            if let value = item[key] as? NSNumber { return value.stringValue }
+        }
+        return nil
+    }
+
+    private func intField(_ item: [String: Any], _ keys: [String]) -> Int {
+        for key in keys {
+            if let value = item[key] as? NSNumber { return value.intValue }
+            if let value = item[key] as? String, let parsed = Int(value) { return parsed }
+        }
+        return 0
+    }
+
+    /// Lyric candidates straight from krcs, no song hash needed.
+    /// Keyword form is "<歌手> - <歌名>" (the shape krcs expects);
+    /// no duration is sent — the query carries no track duration, and
+    /// candidate duration is only a sorting hint, never a filter.
+    private func candidateSearch(_ keyword: String, deadline: Date?) throws -> [KugouCandidate] {
+        var components = URLComponents(string: "https://krcs.kugou.com/search")!
         components.queryItems = [
-            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "ver", value: "1"),
+            URLQueryItem(name: "man", value: "yes"),
+            URLQueryItem(name: "client", value: "mobi"),
             URLQueryItem(name: "keyword", value: keyword),
-            URLQueryItem(name: "page", value: "1"),
-            URLQueryItem(name: "pagesize", value: "10"),
-            URLQueryItem(name: "showtype", value: "1"),
         ]
         guard let url = components.url else {
             throw LyricsError.decodingError
         }
-        let data = try fetchData(from: url, headers: Self.kugouHeaders)
-        guard !data.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let info = (json["data"] as? [String: Any])?["info"] as? [[String: Any]] else {
-            writeDebugLog("[酷狗音乐] Direct search for '\(keyword)' returned \(data.count) bytes, no usable info")
+        let data = try fetchData(from: url, headers: Self.kugouHeaders, deadline: deadline)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawCandidates = json["candidates"] as? [[String: Any]] else {
+            writeDebugLog("[酷狗音乐] krcs search for '\(keyword)' returned \(data.count) bytes, no candidates array")
             throw LyricsError.decodingError
         }
-        return info.compactMap { item in
-            guard let name = item["songname"] as? String,
-                  let hash = item["hash"] as? String, !hash.isEmpty else {
+        if let first = rawCandidates.first {
+            writeDebugLog("[酷狗音乐] krcs search for '\(keyword)': \(rawCandidates.count) candidates, first keys=\(first.keys.sorted().joined(separator: ","))")
+        } else {
+            writeDebugLog("[酷狗音乐] krcs search for '\(keyword)': 0 candidates")
+        }
+        return rawCandidates.compactMap { item in
+            guard let id = stringField(item, ["id"]),
+                  let accessKey = stringField(item, ["accesskey", "accessKey"]) else {
                 return nil
             }
-            let cover = (item["imgurl"] as? String)?
+            var durationMs = intField(item, ["duration", "timelength", "timeLength", "length"])
+            // Seconds-shaped durations (< 3600) are scaled to ms; a
+            // real ms duration is never that small for a full song.
+            if durationMs > 0, durationMs < 3600 { durationMs *= 1000 }
+            let cover = stringField(item, ["imgurl", "imgUrl", "pic", "cover"])?
                 .replacingOccurrences(of: "{size}", with: "400")
-            return KugouSong(
-                name: name,
-                singer: (item["singername"] as? String) ?? "",
-                hash: hash,
-                durationSeconds: (item["duration"] as? NSNumber)?.intValue ?? 0,
+            return KugouCandidate(
+                id: id,
+                accessKey: accessKey,
+                song: stringField(item, ["song", "songname", "name", "title"]) ?? "",
+                singer: stringField(item, ["singer", "singername", "artist", "author"]) ?? "",
+                durationMs: durationMs,
                 coverURL: cover
             )
         }
     }
 
-    private func directLyricsText(for song: KugouSong) throws -> String {
-        var searchComponents = URLComponents(string: "https://lyrics.kugou.com/search")!
-        searchComponents.queryItems = [
-            URLQueryItem(name: "ver", value: "1"),
-            URLQueryItem(name: "man", value: "yes"),
-            URLQueryItem(name: "client", value: "mobi"),
-            URLQueryItem(name: "keyword", value: "\(song.name) \(song.singer)"),
-            URLQueryItem(name: "duration", value: String(song.durationSeconds * 1000)),
-            URLQueryItem(name: "hash", value: song.hash),
-        ]
-        guard let searchURL = searchComponents.url else {
-            throw LyricsError.decodingError
+    /// Best candidate: BOTH title and artist must match (exact first),
+    /// same rule as every other provider — never a wrong song's lyrics.
+    /// Candidate order is kept within each group (krcs ranks by
+    /// relevance/duration already).
+    private func bestCandidate(
+        _ candidates: [KugouCandidate],
+        title: String,
+        artist: String
+    ) -> KugouCandidate? {
+        let normTitle = normalizedForMatch(title)
+        let normArtist = normalizedForMatch(artist.strippedTrackTitle)
+        let normArtistFull = normalizedForMatch(artist)
+        func artistMatches(_ candidate: KugouCandidate) -> Bool {
+            normalizedForMatch(candidate.singer).containsInsensitive(normArtist)
+                || normalizedForMatch(candidate.singer).containsInsensitive(normArtistFull)
         }
-        let searchData = try fetchData(from: searchURL, headers: Self.kugouHeaders)
-        guard let searchJSON = try? JSONSerialization.jsonObject(with: searchData) as? [String: Any],
-              let candidate = (searchJSON["candidates"] as? [[String: Any]])?.first,
-              let candidateId = (candidate["id"] as? NSNumber)?.stringValue
-                ?? candidate["id"] as? String,
-              let accessKey = candidate["accesskey"] as? String else {
-            writeDebugLog("[酷狗音乐] Direct lyric search for '\(song.name)' returned \(searchData.count) bytes, no candidate")
-            throw LyricsError.noSuchSong
+        let exact = candidates.filter {
+            normalizedForMatch($0.song) == normTitle && artistMatches($0)
         }
+        if let first = exact.first { return first }
+        let contains = candidates.filter {
+            (normalizedForMatch($0.song).containsInsensitive(normTitle)
+                || normTitle.containsInsensitive(normalizedForMatch($0.song)))
+                && artistMatches($0)
+        }
+        return contains.first
+    }
 
-        var downloadComponents = URLComponents(string: "https://lyrics.kugou.com/download")!
-        downloadComponents.queryItems = [
+    /// Raw lyric payload for one candidate: fmt=krc returns the
+    /// encrypted binary, fmt=lrc the plain LRC text, both base64 in
+    /// the JSON `content` field.
+    private func downloadContent(_ candidate: KugouCandidate, fmt: String, deadline: Date?) throws -> Data {
+        var components = URLComponents(string: "https://lyrics.kugou.com/download")!
+        components.queryItems = [
             URLQueryItem(name: "ver", value: "1"),
             URLQueryItem(name: "client", value: "pc"),
-            URLQueryItem(name: "id", value: candidateId),
-            URLQueryItem(name: "accesskey", value: accessKey),
-            URLQueryItem(name: "fmt", value: "lrc"),
+            URLQueryItem(name: "id", value: candidate.id),
+            URLQueryItem(name: "accesskey", value: candidate.accessKey),
+            URLQueryItem(name: "fmt", value: fmt),
             URLQueryItem(name: "charset", value: "utf8"),
         ]
-        guard let downloadURL = downloadComponents.url else {
+        guard let url = components.url else {
             throw LyricsError.decodingError
         }
-        let downloadData = try fetchData(from: downloadURL, headers: Self.kugouHeaders)
-        guard let downloadJSON = try? JSONSerialization.jsonObject(with: downloadData) as? [String: Any],
-              let content = downloadJSON["content"] as? String,
-              let decoded = Data(base64Encoded: content),
-              let text = String(data: decoded, encoding: .utf8),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            writeDebugLog("[酷狗音乐] Direct lyric download for '\(song.name)' returned \(downloadData.count) bytes, no content")
+        let data = try fetchData(from: url, headers: Self.kugouHeaders, deadline: deadline)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let content = json["content"] as? String,
+              let decoded = Data(base64Encoded: content), !decoded.isEmpty else {
+            writeDebugLog("[酷狗音乐] download fmt=\(fmt) for '\(candidate.song)' returned \(data.count) bytes, no content")
             throw LyricsError.noSuchSong
+        }
+        return decoded
+    }
+
+    /// KRC decode: skip the 4-byte `krc1` header, XOR with the fixed
+    /// 16-byte key, zlib-inflate, UTF-8 (BOM tolerated). Returns nil
+    /// on any failure; the first 16 bytes are logged as hex (never
+    /// lyric content) so a format change is diagnosable on-device.
+    private func decryptKRC(_ data: Data) -> String? {
+        let key: [UInt8] = [
+            0x40, 0x47, 0x61, 0x77, 0x5E, 0x32, 0x74, 0x47,
+            0x51, 0x36, 0x31, 0x2D, 0xCE, 0xD2, 0x6E, 0x69,
+        ]
+        func hexPrefix(_ bytes: [UInt8]) -> String {
+            bytes.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+        }
+        let raw = [UInt8](data)
+        guard raw.count > 4, Array(raw.prefix(4)) == Array("krc1".utf8) else {
+            writeDebugLog("[酷狗音乐] KRC decrypt failed: bad header, first bytes \(hexPrefix(raw))")
+            return nil
+        }
+        var cipher = Array(raw.dropFirst(4))
+        for index in cipher.indices {
+            cipher[index] ^= key[index % key.count]
+        }
+        guard let inflated = Self.inflateZlib(Data(cipher)) else {
+            writeDebugLog("[酷狗音乐] KRC decrypt failed: inflate error, first bytes \(hexPrefix(cipher))")
+            return nil
+        }
+        var text = String(data: inflated, encoding: .utf8) ?? ""
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            writeDebugLog("[酷狗音乐] KRC decrypt failed: empty text after inflate")
+            return nil
         }
         return text
     }
 
-    private func directGetLyrics(_ query: LyricsSearchQuery) throws -> LyricsDto {
-        let strippedTitle = query.title.strippedTrackTitle
-        let normTitle = normalizedForMatch(strippedTitle)
-        let normArtist = normalizedForMatch(query.primaryArtist.strippedTrackTitle)
-        let normArtistFull = normalizedForMatch(query.primaryArtist)
+    /// zlib inflate via the system Compression framework. Apple's
+    /// COMPRESSION_ZLIB is raw DEFLATE (no zlib wrapper), so the
+    /// 2-byte zlib header and 4-byte Adler tail are stripped when the
+    /// header looks like zlib (CM=8); the unstripped stream is tried
+    /// as a fallback in case the payload is raw already.
+    private static func inflateZlib(_ data: Data) -> Data? {
+        var payloads: [Data] = []
+        if data.count > 6, data[0] & 0x0F == 8 {
+            payloads.append(data.subdata(in: 2..<(data.count - 4)))
+        }
+        payloads.append(data)
+        for payload in payloads {
+            if let inflated = inflateRawDeflate(payload) {
+                return inflated
+            }
+        }
+        return nil
+    }
 
+    private static func inflateRawDeflate(_ data: Data) -> Data? {
+        var capacity = max(data.count * 4, 64 * 1024)
+        for _ in 0..<6 {
+            var destination = Data(count: capacity)
+            let written = destination.withUnsafeMutableBytes { destinationBuffer -> Int in
+                data.withUnsafeBytes { sourceBuffer -> Int in
+                    compression_decode_buffer(
+                        destinationBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                        capacity,
+                        sourceBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                        data.count,
+                        nil,
+                        COMPRESSION_ZLIB
+                    )
+                }
+            }
+            if written > 0, written < capacity {
+                destination.count = written
+                return destination
+            }
+            // 0 = error or output full; grow and retry. A genuinely
+            // corrupt stream keeps returning 0 and falls out nil.
+            capacity *= 4
+        }
+        return nil
+    }
+
+    /// Parses KRC text into line DTOs plus a word-timed karaoke DTO,
+    /// mirroring parseYRC. KRC word offsets are RELATIVE to the line
+    /// start (`<offset,duration,0>word`), unlike YRC's absolute ms.
+    /// Header/metadata lines (`[ti:]`, `[language:]`, ...) carry no
+    /// `[start,duration]` tag and are skipped. Word timing is REAL —
+    /// never averaged from a line duration.
+    private func parseKRC(_ content: String) -> (lines: [LyricsLineDto], karaoke: KaraokeLyricsDto?) {
+        let linePattern = #"\[(\d+),(\d+)\]"#
+        let wordPattern = #"<(\d+),(\d+),\d+>([^<]*)"#
+        guard let lineRegex = try? NSRegularExpression(pattern: linePattern),
+              let wordRegex = try? NSRegularExpression(pattern: wordPattern) else {
+            return ([], nil)
+        }
+
+        var lines: [LyricsLineDto] = []
+        var karaokeLines: [KaraokeLineDto] = []
+
+        for rawLine in content.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("[") else { continue }
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+            guard let lineMatch = lineRegex.firstMatch(in: line, range: fullRange),
+                  lineMatch.range.location == 0 else { continue }
+            let lineStart = Int(nsLine.substring(with: lineMatch.range(at: 1))) ?? 0
+            let lineDuration = Int(nsLine.substring(with: lineMatch.range(at: 2))) ?? 0
+
+            var syllables: [KaraokeSyllableDto] = []
+            for match in wordRegex.matches(in: line, range: fullRange) {
+                let offset = Int(nsLine.substring(with: match.range(at: 1))) ?? 0
+                let duration = Int(nsLine.substring(with: match.range(at: 2))) ?? 0
+                let text = nsLine.substring(with: match.range(at: 3))
+                guard !text.isEmpty else { continue }
+                let start = lineStart + offset
+                syllables.append(KaraokeSyllableDto(
+                    text: text,
+                    startMs: start,
+                    endMs: max(start + duration, start + 1),
+                    isPartOfWord: !text.hasSuffix(" ")
+                ))
+            }
+            guard !syllables.isEmpty else { continue }
+            if var last = syllables.last {
+                last.isPartOfWord = false
+                syllables[syllables.count - 1] = last
+            }
+
+            let lineText = syllables.map(\.text).joined()
+                .trimmingCharacters(in: .whitespaces)
+            guard !lineText.isEmpty else { continue }
+            lines.append(LyricsLineDto(content: lineText.lyricsNoteIfEmpty, offsetMs: lineStart))
+            karaokeLines.append(KaraokeLineDto(
+                syllables: syllables,
+                startMs: lineStart,
+                endMs: max(lineStart + lineDuration, syllables.map(\.endMs).max() ?? lineStart)
+            ))
+        }
+
+        lines.sort { ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0) }
+        karaokeLines.sort { $0.startMs < $1.startMs }
+        guard !lines.isEmpty, !karaokeLines.isEmpty else { return ([], nil) }
+        let karaoke = KaraokeLyricsDto(
+            lines: karaokeLines, songWriters: [], providerCode: nil, providerName: "酷狗音乐"
+        )
+        return (lines, karaoke)
+    }
+
+    /// Word-timed KRC for one matched candidate. Throws noSuchSong
+    /// when KRC is absent/undecodable/unparseable so the caller can
+    /// degrade to line lyrics. Publishes the karaoke DTO.
+    private func wordLyrics(
+        for candidate: KugouCandidate,
+        spotifyTrackId: String,
+        deadline: Date?
+    ) throws -> LyricsDto {
+        let payload = try downloadContent(candidate, fmt: "krc", deadline: deadline)
+        guard let text = decryptKRC(payload) else {
+            throw LyricsError.noSuchSong
+        }
+        let (lines, karaoke) = parseKRC(text)
+        guard let karaoke, !lines.isEmpty else {
+            writeDebugLog("[酷狗音乐] KRC for '\(candidate.song)' parsed to no word lines")
+            throw LyricsError.noSuchSong
+        }
+        var karaokeWithCover = karaoke
+        if karaokeWithCover.coverArtURL == nil {
+            karaokeWithCover.coverArtURL = candidate.coverURL
+        }
+        KaraokeLyricsStore.shared.set(trackId: spotifyTrackId, lyrics: karaokeWithCover)
+        writeDebugLog("[酷狗音乐] KRC word lyrics for '\(candidate.song)' / '\(candidate.singer)' (\(lines.count) lines)")
+        return LyricsDto(
+            lines: lines,
+            timeSynced: true,
+            romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+            providerCredit: "酷狗音乐",
+            coverArtURL: candidate.coverURL
+        )
+    }
+
+    /// Line-timed LRC for one matched candidate (KRC degradation).
+    private func lineLyrics(for candidate: KugouCandidate, deadline: Date?) throws -> LyricsDto {
+        let payload = try downloadContent(candidate, fmt: "lrc", deadline: deadline)
+        guard let text = String(data: payload, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LyricsError.noSuchSong
+        }
+        let (lines, timeSynced) = parseLRC(text)
+        guard !lines.isEmpty else { throw LyricsError.noSuchSong }
+        writeDebugLog("[酷狗音乐] LRC line lyrics for '\(candidate.song)' / '\(candidate.singer)' (\(lines.count) lines)")
+        return LyricsDto(
+            lines: lines,
+            timeSynced: timeSynced,
+            romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
+            providerCredit: "酷狗音乐",
+            coverArtURL: candidate.coverURL
+        )
+    }
+
+    /// Candidate search + match across the two keyword forms.
+    /// Returns the matched candidate, or nil when krcs has no
+    /// title+artist match. Network/decode failures throw so the
+    /// caller can degrade to Meting with a log line.
+    private func matchedCandidate(_ query: LyricsSearchQuery, deadline: Date?) throws -> KugouCandidate? {
+        let strippedTitle = query.title.strippedTrackTitle
         let keywords = [
-            "\(strippedTitle) \(query.primaryArtist)",
+            "\(query.primaryArtist) - \(strippedTitle)",
             strippedTitle,
         ]
         for keyword in keywords {
             guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-            let songs = try directSearch(keyword)
-            func artistMatches(_ song: KugouSong) -> Bool {
-                normalizedForMatch(song.singer).containsInsensitive(normArtist)
-                    || normalizedForMatch(song.singer).containsInsensitive(normArtistFull)
+            if let deadline, deadline.timeIntervalSinceNow <= 0 {
+                writeDebugLog("[酷狗音乐] playback budget \(Self.playbackBudget)s exceeded before krcs search '\(keyword)'")
+                throw LyricsError.noSuchSong
             }
-            let exact = songs.filter {
-                normalizedForMatch($0.name) == normTitle && artistMatches($0)
+            do {
+                let candidates = try candidateSearch(keyword, deadline: deadline)
+                if let candidate = bestCandidate(candidates, title: strippedTitle, artist: query.primaryArtist) {
+                    return candidate
+                }
+            } catch {
+                if LyricsDownloadHTTP.isDownloading { throw error }
+                writeDebugLog("[酷狗音乐] krcs search failed for '\(keyword)' (\(error)); trying next keyword form")
             }
-            let contains = songs.filter {
-                (normalizedForMatch($0.name).containsInsensitive(normTitle)
-                    || normTitle.containsInsensitive(normalizedForMatch($0.name)))
-                    && artistMatches($0)
-            }
-            guard let song = exact.first ?? contains.first else { continue }
-            let (lines, timeSynced) = parseLRC(try directLyricsText(for: song))
-            guard !lines.isEmpty else { throw LyricsError.noSuchSong }
-            writeDebugLog("[酷狗音乐] Direct Kugou supplied lyrics for '\(song.name)' / '\(song.singer)'")
-            return LyricsDto(
-                lines: lines,
-                timeSynced: timeSynced,
-                romanization: lines.map(\.content).canBeRomanized ? .canBeRomanized : .original,
-                providerCredit: "酷狗音乐",
-                coverArtURL: song.coverURL
-            )
         }
-        throw LyricsError.noSuchSong
+        return nil
     }
 
     override func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions) throws -> LyricsDto {
+        try getLyrics(query, options: options, lineFallback: nil)
+    }
+
+    /// Word-first tail of the chain (Brandy 2026-12-12): Kugou KRC
+    /// word timing beats the stashed Qishui line lyrics; with no word
+    /// timing anywhere the stash serves ahead of Kugou line lyrics;
+    /// Meting line is the last resort. Every degradation is logged.
+    func getLyrics(_ query: LyricsSearchQuery, options: LyricsOptions, lineFallback: LyricsDto?) throws -> LyricsDto {
+        let deadline = LyricsDownloadHTTP.isDownloading
+            ? nil
+            : Date().addingTimeInterval(Self.playbackBudget)
+
+        var candidate: KugouCandidate?
         do {
-            return try directGetLyrics(query)
+            candidate = try matchedCandidate(query, deadline: deadline)
         } catch {
             if LyricsDownloadHTTP.isDownloading { throw error }
-            writeDebugLog("[酷狗音乐] Direct Kugou failed for '\(query.title)' (\(error)), falling back to Meting")
-            return try super.getLyrics(query, options: options)
+            writeDebugLog("[酷狗音乐] krcs candidate search failed for '\(query.title)' (\(error)); degrading past direct Kugou")
         }
+
+        if let candidate {
+            do {
+                return try wordLyrics(for: candidate, spotifyTrackId: query.spotifyTrackId, deadline: deadline)
+            } catch {
+                if LyricsDownloadHTTP.isDownloading { throw error }
+                writeDebugLog("[酷狗音乐] KRC word lyrics failed for '\(candidate.song)' (\(error)); degrading to line lyrics")
+            }
+        }
+
+        if let lineFallback {
+            writeDebugLog("[汽水音乐] No word timing from QQ/NetEase/Kugou KRC for '\(query.title)' / '\(query.primaryArtist)'; using stashed Qishui line lyrics as 整行兜底 (\(lineFallback.lines.count) lines) ahead of 酷狗整行")
+            return lineFallback
+        }
+
+        if let candidate {
+            do {
+                return try lineLyrics(for: candidate, deadline: deadline)
+            } catch {
+                if LyricsDownloadHTTP.isDownloading { throw error }
+                writeDebugLog("[酷狗音乐] Direct LRC failed for '\(candidate.song)' (\(error)), falling back to Meting")
+            }
+        } else {
+            writeDebugLog("[酷狗音乐] No direct Kugou candidate for '\(query.title)' / '\(query.primaryArtist)', falling back to Meting")
+        }
+        return try super.getLyrics(query, options: options)
     }
 }
 
