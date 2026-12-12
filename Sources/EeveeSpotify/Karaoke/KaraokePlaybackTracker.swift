@@ -84,7 +84,17 @@ final class KaraokePlaybackTracker {
 
         let positionRaw: Double = (safeValue("position") as? NSNumber)?.doubleValue ?? lastPosition
         let playbackSpeed: Double = (safeValue("playbackSpeed") as? NSNumber)?.doubleValue ?? lastPlaybackSpeed
-        let isPlaying: Bool = (safeValue("isPlaying") as? Bool) ?? lastIsPlaying
+        // SPTPlayerState carries BOTH isPlaying and isPaused, and they can
+        // be true at once: pausing does not clear isPlaying (SpeedPitch's
+        // clock, verified against the same class, computes
+        // playing = isPlaying && !isPaused). Reading isPlaying alone left
+        // lastIsPlaying true after a pause, so the header icon flipped
+        // back to "pause" on the next refresh even though playback had
+        // stopped. Missing keys keep the old behaviour (no isPaused key
+        // reads as not paused).
+        let rawIsPlaying = safeValue("isPlaying") as? Bool
+        let rawIsPaused = safeValue("isPaused") as? Bool
+        let isPlaying: Bool = (rawIsPlaying ?? lastIsPlaying) && !(rawIsPaused ?? false)
 
         // A state whose item is not a music track (podcast episode, ad, local file)
         // means the previous track's lyrics no longer apply.
@@ -94,6 +104,9 @@ final class KaraokePlaybackTracker {
             self.lastPosition = positionRaw
             self.lastPositionStamp = self.uptimeSec()
             self.lastPlaybackSpeed = playbackSpeed
+            if self.lastIsPlaying != isPlaying {
+                writeDebugLog("[Karaoke] tracker playing \(self.lastIsPlaying) -> \(isPlaying) (state isPlaying=\(String(describing: rawIsPlaying)) isPaused=\(String(describing: rawIsPaused)))")
+            }
             self.lastIsPlaying = isPlaying
 
             let previousTrackId = self.lastTrackId

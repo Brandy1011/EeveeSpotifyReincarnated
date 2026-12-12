@@ -54,7 +54,14 @@ struct KaraokeLyricsView: View {
     /// in the view body never re-rendered, so the icon stayed "pause"
     /// after pausing (Brandy).
     @State private var isPlaying = KaraokeNowPlayingControls.isPlaying
-    /// Heart state: read from Spotify's own heart button when found,
+    /// Optimistic target after a play/pause tap, held briefly: the tracker
+    /// can lag the tap (or, before its isPaused fix, never report the
+    /// pause at all), and the 0.6s/1s refresh must not flip the icon back
+    /// to the pre-tap glyph while the tap is still settling. Cleared once
+    /// the tracker agrees or the hold expires.
+    @State private var pendingPlayTarget: Bool?
+    @State private var pendingPlayUntil: Date = .distantPast
+    /// Heart state: read from Spotify's own Like button when found,
     /// local toggle otherwise (see KaraokeNowPlayingControls).
     @State private var isLiked = false
     @State private var showMenu = false
@@ -259,11 +266,16 @@ struct KaraokeLyricsView: View {
     }
 
     /// Portrait cover: flush top/left/right (no border on the flush
-    /// sides), bottom edge feathered into the blurred background with a
-    /// long multi-stop ease — the old single linear ramp over the last
-    /// 14% read as a visible horizontal band where the fade started.
-    /// A hairline highlight along the feathered bottom edge replaces a
-    /// hard border.
+    /// sides), bottom edge feathered into the blurred background over
+    /// the last 34% of the cover height with a multi-stop smoothstep
+    /// ease (alpha sampled from 1 - (3t² - 2t³), so the fade starts
+    /// and ends with near-zero slope — no visible band where it
+    /// begins, no kink where it meets the background). The previous
+    /// 24% feather still showed the seam on-device (牡丹亭 portrait),
+    /// and its 1pt white hairline highlight along the bottom edge
+    /// read as a hard line exactly at the seam, so the highlight is
+    /// removed entirely: with a feather this long, any border line
+    /// only reintroduces the edge the feather exists to dissolve.
     private func portraitCoverView(width: CGFloat, height: CGFloat) -> some View {
         coverImage
             .frame(width: width, height: height)
@@ -271,32 +283,33 @@ struct KaraokeLyricsView: View {
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.76),
-                        .init(color: .black.opacity(0.72), location: 0.88),
-                        .init(color: .black.opacity(0.32), location: 0.96),
+                        .init(color: .black, location: 0.66),
+                        .init(color: .black.opacity(0.92), location: 0.72),
+                        .init(color: .black.opacity(0.71), location: 0.78),
+                        .init(color: .black.opacity(0.50), location: 0.83),
+                        .init(color: .black.opacity(0.29), location: 0.88),
+                        .init(color: .black.opacity(0.16), location: 0.915),
+                        .init(color: .black.opacity(0.06), location: 0.95),
                         .init(color: .clear, location: 1),
                     ],
                     startPoint: .top, endPoint: .bottom
                 )
             )
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(LinearGradient(
-                        colors: [.clear, .white.opacity(0.16), .clear],
-                        startPoint: .leading, endPoint: .trailing))
-                    .frame(height: 1)
-                    .padding(.horizontal, 24)
-            }
             .contentShape(Rectangle())
             .overlay(alignment: .top) { dragHandleZone }
             .gesture(dismissDrag)
     }
 
     /// Landscape cover: flush left/bottom (no border there), right edge
-    /// feathered horizontally into the lyrics column, top edge softened
-    /// too (the 12pt top gap otherwise shows a hard top line against the
-    /// blurred background). Hairline highlight on the feathered right
-    /// edge only. No vertical bottom fade — that is portrait-only.
+    /// feathered horizontally into the lyrics column over the last 32%
+    /// of the cover width with the same multi-stop smoothstep ease as
+    /// portrait (the previous 22% feather still showed the seam
+    /// on-device, 牡丹亭 landscape), top edge softened too (the 12pt
+    /// top gap otherwise shows a hard top line against the blurred
+    /// background). The 1pt white hairline highlight on the right edge
+    /// is removed for the same reason as portrait's: it drew a hard
+    /// vertical line exactly at the seam. No vertical bottom fade —
+    /// that is portrait-only.
     private func landscapeCoverView(width: CGFloat, height: CGFloat) -> some View {
         coverImage
             .frame(width: width, height: height)
@@ -304,9 +317,13 @@ struct KaraokeLyricsView: View {
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.78),
-                        .init(color: .black.opacity(0.70), location: 0.89),
-                        .init(color: .black.opacity(0.30), location: 0.96),
+                        .init(color: .black, location: 0.68),
+                        .init(color: .black.opacity(0.92), location: 0.735),
+                        .init(color: .black.opacity(0.73), location: 0.79),
+                        .init(color: .black.opacity(0.50), location: 0.84),
+                        .init(color: .black.opacity(0.27), location: 0.89),
+                        .init(color: .black.opacity(0.14), location: 0.925),
+                        .init(color: .black.opacity(0.04), location: 0.96),
                         .init(color: .clear, location: 1),
                     ],
                     startPoint: .leading, endPoint: .trailing
@@ -322,14 +339,6 @@ struct KaraokeLyricsView: View {
                     startPoint: .top, endPoint: .bottom
                 )
             )
-            .overlay(alignment: .trailing) {
-                Rectangle()
-                    .fill(LinearGradient(
-                        colors: [.clear, .white.opacity(0.16), .clear],
-                        startPoint: .top, endPoint: .bottom))
-                    .frame(width: 1)
-                    .padding(.vertical, 24)
-            }
             .contentShape(Rectangle())
             .overlay(alignment: .top) { dragHandleZone }
             .gesture(dismissDrag)
@@ -387,10 +396,19 @@ struct KaraokeLyricsView: View {
             Spacer()
             HStack(spacing: 22) {
                 Button(action: {
-                    KaraokeNowPlayingControls.togglePlayPause()
-                    isPlaying.toggle()
-                    // Settle on the tracker's real state shortly after.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { refreshControlStates() }
+                    // Only flip the icon when a toggle actually fired, to
+                    // the target state it fired towards (paused shows the
+                    // play glyph, playing shows the pause glyph).
+                    if let target = KaraokeNowPlayingControls.togglePlayPause(currentIconPlaying: isPlaying) {
+                        isPlaying = target
+                        pendingPlayTarget = target
+                        pendingPlayUntil = Date().addingTimeInterval(2.5)
+                        writeDebugLog("[Karaoke] play icon -> \(target ? "pause.fill (playing)" : "play.fill (paused)") trackerPlaying=\(KaraokeNowPlayingControls.isPlaying)")
+                        // Settle on the tracker's real state shortly
+                        // after, and again once the optimistic hold ends.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { refreshControlStates() }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { refreshControlStates() }
+                    }
                 }) {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 22, weight: .semibold))
@@ -399,10 +417,14 @@ struct KaraokeLyricsView: View {
                         .frame(width: 44, height: 44)
                 }
                 Button(action: {
+                    // Flip optimistically only when Spotify's Like button
+                    // was actually tapped; the refresh then reads the real
+                    // liked state back from that button. A no-match tap
+                    // (dumped to the log) must not fake a liked state.
                     if KaraokeNowPlayingControls.toggleHeart() {
+                        isLiked.toggle()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { refreshControlStates() }
                     }
-                    isLiked.toggle()
                 }) {
                     Image(systemName: isLiked ? "heart.fill" : "heart")
                         .font(.system(size: 22, weight: .semibold))
@@ -432,12 +454,22 @@ struct KaraokeLyricsView: View {
     /// Portrait scrim: vertical, fading in below the title row and back
     /// out at the bottom so neither the top nor the bottom edge of the
     /// lyrics area shows a hard horizontal line against the background.
+    /// The fade-in is stretched to match the cover's longer 34%
+    /// feather above it: the scrim now reaches only 0.08 by 18% and
+    /// its ~0.20 plateau at 45–75%, so the whole cover→title→lyrics
+    /// column darkens as one continuous ramp instead of the scrim
+    /// stepping in right under the title row and drawing a second
+    /// seam below the feather. Peak strength is essentially unchanged
+    /// (0.22 → 0.20), so lyric readability holds; the title row keeps
+    /// relying on its text shadow, as before (a scrim rectangle behind
+    /// it rendered as a grey strip, Brandy #39).
     private var portraitLyricsScrim: LinearGradient {
         LinearGradient(
             stops: [
                 .init(color: Color.black.opacity(0.0), location: 0),
-                .init(color: Color.black.opacity(0.14), location: 0.22),
-                .init(color: Color.black.opacity(0.22), location: 0.55),
+                .init(color: Color.black.opacity(0.08), location: 0.18),
+                .init(color: Color.black.opacity(0.18), location: 0.45),
+                .init(color: Color.black.opacity(0.20), location: 0.75),
                 .init(color: Color.black.opacity(0.10), location: 1),
             ],
             startPoint: .top, endPoint: .bottom
@@ -448,6 +480,14 @@ struct KaraokeLyricsView: View {
     /// right edge so the column blends out of the cover, then holds.
     /// The old shared vertical scrim darkened the column top-to-bottom
     /// and left the cover/column seam hard (Brandy: 横屏歌词左边过渡不自然).
+    /// The fade-in is stretched to continue the cover's longer 32%
+    /// feather: still 0 exactly at the seam (any floor there would
+    /// step against the feather's transparent end and redraw the
+    /// seam), only 0.07 by 16% of the column, plateau 0.20 from 65%.
+    /// Cover feather + scrim ramp now form one continuous transition
+    /// instead of the scrim darkening quickly right where the cover
+    /// finishes fading. Plateau strength is unchanged, so lyric
+    /// readability holds.
     /// A vertical top fade is masked over it as well (Brandy:
     /// 横屏右侧上边羽化加大一点): the scrim eases in over the top 18%
     /// of the column instead of meeting the top edge at full strength.
@@ -458,8 +498,9 @@ struct KaraokeLyricsView: View {
         LinearGradient(
             stops: [
                 .init(color: Color.black.opacity(0.0), location: 0),
-                .init(color: Color.black.opacity(0.14), location: 0.20),
-                .init(color: Color.black.opacity(0.20), location: 0.55),
+                .init(color: Color.black.opacity(0.07), location: 0.16),
+                .init(color: Color.black.opacity(0.15), location: 0.38),
+                .init(color: Color.black.opacity(0.20), location: 0.65),
                 .init(color: Color.black.opacity(0.20), location: 1),
             ],
             startPoint: .leading, endPoint: .trailing
@@ -616,9 +657,30 @@ struct KaraokeLyricsView: View {
     /// already has, so the row cannot go blank mid-song. Displayed in
     /// Simplified Chinese (Brandy: Traditional auto-converts to Simplified).
     private func refreshControlStates() {
-        isPlaying = KaraokeNowPlayingControls.isPlaying
-        if let liked = KaraokeNowPlayingControls.heartIsLiked() {
+        let trackerPlaying = KaraokeNowPlayingControls.isPlaying
+        if let target = pendingPlayTarget, Date() < pendingPlayUntil {
+            if trackerPlaying == target {
+                pendingPlayTarget = nil
+                if isPlaying != target {
+                    isPlaying = target
+                    writeDebugLog("[Karaoke] play icon settled -> \(target ? "pause.fill (playing)" : "play.fill (paused)") trackerPlaying=\(trackerPlaying)")
+                }
+            } else {
+                // Tracker still reports the pre-tap state: keep the
+                // tapped-to glyph instead of flipping back.
+                if isPlaying != target { isPlaying = target }
+                writeDebugLog("[Karaoke] play icon held at \(target ? "pause.fill (playing)" : "play.fill (paused)"); trackerPlaying=\(trackerPlaying) disagrees (recent tap)")
+            }
+        } else {
+            pendingPlayTarget = nil
+            if isPlaying != trackerPlaying {
+                isPlaying = trackerPlaying
+                writeDebugLog("[Karaoke] play icon -> \(trackerPlaying ? "pause.fill (playing)" : "play.fill (paused)") from trackerPlaying=\(trackerPlaying)")
+            }
+        }
+        if let liked = KaraokeNowPlayingControls.heartIsLiked(), liked != isLiked {
             isLiked = liked
+            writeDebugLog("[Karaoke] heart icon -> \(liked ? "heart.fill (liked)" : "heart (not liked)") from Spotify Like button")
         }
     }
 
