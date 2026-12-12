@@ -11,9 +11,15 @@ import SwiftUI
 /// itself is alpha-hidden (layout untouched, no buttons covered:
 /// the overlay ignores touches).
 ///
-/// TimelineView drives the fill from the playback tracker every
-/// frame, so the sweep's 0.1s timer only has to swap the root view
-/// when the line/track/geometry changes, not repaint progress.
+/// TimelineView drives the fill from the playback tracker at the
+/// same 30fps cadence as the custom lyrics view. Display-rate
+/// (.animation) updates fought KaraokeLineView's per-word
+/// .animation interpolation — each new frame restarted the 0.08s
+/// fill animation, so the native line lagged and rubber-banded
+/// while the custom view (30fps) stayed smooth (Brandy
+/// 2026-12-12: 上方原生单行逐字不自然，自定义视图没问题).
+/// The sweep's 0.1s timer only swaps the root view when the
+/// line/track/geometry changes, not repaint progress.
 @available(iOS 15.0, *)
 struct KaraokeNativeLineView: View {
     let layout: KaraokeLineLayout
@@ -25,7 +31,7 @@ struct KaraokeNativeLineView: View {
     let syncOffsetMs: Int
 
     var body: some View {
-        TimelineView(.animation) { _ in
+        TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { _ in
             KaraokeLineView(
                 layout: layout,
                 currentMs: KaraokePlaybackTracker.shared.currentPositionMs() + syncOffsetMs,

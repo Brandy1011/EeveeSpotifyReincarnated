@@ -17,6 +17,11 @@ final class KaraokePlaybackTracker {
     private var lastPositionStamp: TimeInterval = 0
     private var lastPlaybackSpeed: Double = 1.0
     private var lastIsPlaying: Bool = false
+    /// Highest position handed out since the last snap (seek / track
+    /// change / pause). While playing, the reported position never
+    /// moves backwards — a backwards step is what made the word fill
+    /// visibly stutter (Brandy 2026-12-12: 逐字滚动不自然).
+    private var monotonicFloor: Double = 0
     private var lastTrackId: String?
     // Only ever set from the player observer, unlike lastTrackId (which a lyrics fetch also sets).
     private var observedTrackId: String?
@@ -101,8 +106,25 @@ final class KaraokePlaybackTracker {
         let isNonTrackItem = trackId == nil && !uriString.isEmpty
 
         queue.async {
-            self.lastPosition = positionRaw
-            self.lastPositionStamp = self.uptimeSec()
+            // Smooth anchor correction: state callbacks report a
+            // position that lags/jitters against the extrapolated
+            // clock, and hard-resetting the anchor to it made the
+            // native line's word fill jump backwards and forwards.
+            // Small errors are absorbed gradually (35% per callback);
+            // a seek or track change (>1.5s off) snaps immediately.
+            let now = self.uptimeSec()
+            let predicted = (self.lastPositionStamp == 0 || !self.lastIsPlaying)
+                ? self.lastPosition
+                : self.lastPosition + (now - self.lastPositionStamp) * self.lastPlaybackSpeed
+            let error = positionRaw - predicted
+            let trackChanged = trackId != nil && trackId != self.observedTrackId
+            if self.lastPositionStamp == 0 || trackChanged || abs(error) > 1.5 || !isPlaying {
+                self.lastPosition = positionRaw
+                self.monotonicFloor = positionRaw
+            } else {
+                self.lastPosition = predicted + error * 0.35
+            }
+            self.lastPositionStamp = now
             self.lastPlaybackSpeed = playbackSpeed
             if self.lastIsPlaying != isPlaying {
                 writeDebugLog("[Karaoke] tracker playing \(self.lastIsPlaying) -> \(isPlaying) (state isPlaying=\(String(describing: rawIsPlaying)) isPaused=\(String(describing: rawIsPaused)))")
@@ -148,9 +170,16 @@ final class KaraokePlaybackTracker {
     func currentPositionMs() -> Int {
         queue.sync {
             let elapsed = (lastPositionStamp == 0) ? 0 : (uptimeSec() - lastPositionStamp)
-            let estSeconds = lastIsPlaying
+            var estSeconds = lastIsPlaying
                 ? lastPosition + elapsed * lastPlaybackSpeed
                 : lastPosition
+            if lastIsPlaying {
+                // Never hand out a position behind one already shown:
+                // residual anchor jitter would otherwise rewind the
+                // fill for a frame or two.
+                estSeconds = max(estSeconds, monotonicFloor)
+                monotonicFloor = estSeconds
+            }
             return Int(max(0, estSeconds) * 1000)
         }
     }

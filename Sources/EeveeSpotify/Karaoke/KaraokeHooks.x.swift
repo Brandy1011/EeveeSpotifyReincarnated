@@ -677,11 +677,21 @@ final class KaraokePlayerSweep {
         }
         if controller.view.superview !== superview {
             superview.addSubview(controller.view)
+            // Pin to the label with constraints instead of copying
+            // its frame on the 0.1s sweep tick: the preview is a
+            // vertical pager, and frame-copying made the overlay
+            // follow the pager's scroll in 0.1s steps (visible
+            // judder at every line change). Constraints track the
+            // label continuously through scroll and rotation.
+            // Padded vertically for the glow/scale pop.
+            controller.view.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                controller.view.leadingAnchor.constraint(equalTo: label.leadingAnchor, constant: -2),
+                controller.view.trailingAnchor.constraint(equalTo: label.trailingAnchor, constant: 2),
+                controller.view.topAnchor.constraint(equalTo: label.topAnchor, constant: -10),
+                controller.view.bottomAnchor.constraint(equalTo: label.bottomAnchor, constant: 10),
+            ])
         }
-        // Pad vertically for the glow/scale pop; the label's own
-        // frame stays the layout anchor across rotation and
-        // track changes because this runs every tick.
-        controller.view.frame = label.frame.insetBy(dx: -2, dy: -10)
         label.alpha = 0
         claims[key]?.overlayKey = overlayKey
         claims[key]?.appliedText = targetText
