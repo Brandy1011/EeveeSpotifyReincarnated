@@ -28,14 +28,16 @@ final class QishuiLyricsRepository: LyricsRepository {
     private let seoSession: URLSession
 
     private init() {
-        // Search: 5 s. A blocked or slow Qishui must fail fast to QQ Music.
+        // Search: 10 s per attempt. 5 s proved too tight on weak networks
+        // (search timed out and the whole Qishui chain was skipped); the
+        // retry budget in searchTracks caps the total cost instead.
         let searchConfig = URLSessionConfiguration.default
         searchConfig.httpAdditionalHeaders = [
             "User-Agent": Self.browserUA,
             "Accept": "application/json",
         ]
-        searchConfig.timeoutIntervalForRequest = 5
-        searchConfig.timeoutIntervalForResource = 5
+        searchConfig.timeoutIntervalForRequest = 10
+        searchConfig.timeoutIntervalForResource = 10
         searchConfig.allowsExpensiveNetworkAccess = true
         searchConfig.allowsConstrainedNetworkAccess = true
         searchConfig.waitsForConnectivity = false
@@ -56,8 +58,9 @@ final class QishuiLyricsRepository: LyricsRepository {
     }
 
     /// Synchronous fetch that honours the tweak's download gating, mirroring
-    /// `MetingLyricsRepository.fetchData`.
-    private func fetchData(from url: URL, session: URLSession, headers: [String: String]? = nil) throws -> Data {
+    /// `MetingLyricsRepository.fetchData`. Also returns the HTTP status code
+    /// (when there is one) so search attempts can log it.
+    private func fetchData(from url: URL, session: URLSession, headers: [String: String]? = nil) throws -> (data: Data, statusCode: Int?) {
         var request = URLRequest(url: url)
         if let headers = headers {
             for (key, value) in headers {
@@ -67,11 +70,13 @@ final class QishuiLyricsRepository: LyricsRepository {
 
         let semaphore = DispatchSemaphore(value: 0)
         var data: Data?
+        var statusCode: Int?
         var error: Error?
 
-        let task = session.dataTask(with: request) { responseData, _, err in
+        let task = session.dataTask(with: request) { responseData, response, err in
             error = err
             data = responseData
+            statusCode = (response as? HTTPURLResponse)?.statusCode
             semaphore.signal()
         }
 
@@ -85,7 +90,7 @@ final class QishuiLyricsRepository: LyricsRepository {
         guard let data else {
             throw LyricsError.decodingError
         }
-        return data
+        return (data, statusCode)
     }
 
     // MARK: - Search
@@ -119,17 +124,39 @@ final class QishuiLyricsRepository: LyricsRepository {
         return components.url
     }
 
-    /// Android search with the fixed numeric device IDs from the public
-    /// music-lib implementation. (Random UUID device IDs return an empty
-    /// body — the server wants stable, plausible device identifiers.)
-    private func androidSearchURL(keyword: String) -> URL? {
+    /// One set of Android device identifiers for the search fallback.
+    private struct AndroidIDs {
+        var cdid: String
+        var iid: String
+        var deviceId: String
+    }
+
+    /// Device ID pool for the Android search, rotated across retries so a
+    /// single risk-controlled ID does not kill the whole fallback. The
+    /// first entry is the fixed ID set from the public music-lib
+    /// implementation (the one known to return results); the other two are
+    /// constructed in the same format and are NOT verified against the
+    /// server — they only get used when the earlier IDs already failed.
+    /// (Random UUID device IDs return an empty body — the server wants
+    /// stable, plausible device identifiers.)
+    private static let androidIDPool: [AndroidIDs] = [
+        AndroidIDs(cdid: "46556f98-1720-4248-83da-62b74b60b46a",
+                   iid: "2204957404569386", deviceId: "2204957404565290"),
+        AndroidIDs(cdid: "7c2a91d4-5b3e-4f08-9a61-2d84c6e05b37",
+                   iid: "2204957404571042", deviceId: "2204957404568147"),
+        AndroidIDs(cdid: "b9183f6a-84d2-47c5-ae90-51f3d729c8e4",
+                   iid: "2204957404572871", deviceId: "2204957404570193"),
+    ]
+
+    /// Android search with fixed numeric device IDs (see androidIDPool).
+    private func androidSearchURL(keyword: String, ids: AndroidIDs) -> URL? {
         var components = URLComponents(string: Self.androidSearchBase)!
         let nowMs = Int(Date().timeIntervalSince1970 * 1000)
         components.queryItems = [
             URLQueryItem(name: "device_platform", value: "android"),
             URLQueryItem(name: "os", value: "android"),
             URLQueryItem(name: "ssmix", value: "a"),
-            URLQueryItem(name: "cdid", value: "46556f98-1720-4248-83da-62b74b60b46a"),
+            URLQueryItem(name: "cdid", value: ids.cdid),
             URLQueryItem(name: "channel", value: "xiaomi_8478_64"),
             URLQueryItem(name: "aid", value: "386088"),
             URLQueryItem(name: "app_name", value: "luna"),
@@ -149,8 +176,8 @@ final class QishuiLyricsRepository: LyricsRepository {
             URLQueryItem(name: "tz_name", value: "Asia/Shanghai"),
             URLQueryItem(name: "tz_offset", value: "28800"),
             URLQueryItem(name: "package", value: "com.luna.music"),
-            URLQueryItem(name: "iid", value: "2204957404569386"),
-            URLQueryItem(name: "device_id", value: "2204957404565290"),
+            URLQueryItem(name: "iid", value: ids.iid),
+            URLQueryItem(name: "device_id", value: ids.deviceId),
             URLQueryItem(name: "_rticket", value: String(nowMs)),
             URLQueryItem(name: "q", value: keyword),
             URLQueryItem(name: "cursor", value: "0"),
@@ -185,46 +212,110 @@ final class QishuiLyricsRepository: LyricsRepository {
         return tracks
     }
 
+    /// Outcome of one search request.
+    private enum SearchOutcome {
+        /// Tracks found.
+        case tracks([QishuiTrack])
+        /// Transport error, timeout, empty body or error payload —
+        /// worth one more attempt (next retry / endpoint / device ID).
+        case retryable
+        /// Well-formed answer with no tracks — retrying will not help.
+        case exhausted
+        /// The download was cancelled; stop the whole chain.
+        case cancelled
+    }
+
+    /// True when a search body is an error payload (status_code != 0) or
+    /// not JSON at all, as opposed to a well-formed empty result.
+    private static func isErrorBody(_ data: Data) -> Bool {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return true
+        }
+        if let statusCode = json["status_code"] as? NSNumber, statusCode.intValue != 0 {
+            return true
+        }
+        return false
+    }
+
+    /// One search request, fully logged (endpoint, keyword form, status,
+    /// bytes, elapsed) so a user debug log shows exactly where search died.
+    private func searchAttempt(
+        label: String, form: String, keyword: String,
+        url: URL, headers: [String: String]? = nil
+    ) -> SearchOutcome {
+        let started = Date()
+        func elapsedMs() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
+        do {
+            let (data, statusCode) = try fetchData(from: url, session: searchSession, headers: headers)
+            let found = tracks(from: data)
+            writeDebugLog("[汽水音乐] \(label) search form=\(form) keyword='\(keyword)' status=\(statusCode.map(String.init) ?? "-") bytes=\(data.count) tracks=\(found.count) elapsed=\(elapsedMs())ms")
+            if !found.isEmpty { return .tracks(found) }
+            // Empty body is the geo-block / flake signature — retryable.
+            if data.isEmpty { return .retryable }
+            writeDebugLog("[汽水音乐] \(label) search form=\(form) keyword='\(keyword)' no tracks. Body: \(String(data: data, encoding: .utf8)?.prefix(200) ?? "<non-utf8>")")
+            // An error payload (status_code != 0, e.g. a risk-controlled
+            // device ID) or an unparseable body may succeed on the next
+            // endpoint / ID; a well-formed empty result will not.
+            return Self.isErrorBody(data) ? .retryable : .exhausted
+        } catch {
+            writeDebugLog("[汽水音乐] \(label) search form=\(form) keyword='\(keyword)' failed elapsed=\(elapsedMs())ms error=\(error)")
+            if (error as? URLError)?.code == .cancelled { return .cancelled }
+            return .retryable
+        }
+    }
+
     /// Search response: `result_groups[0].data[]`, each item holding
     /// `entity.track` with `id`, `name`, `artists[]` and `album`.
     /// Parsed leniently (JSONSerialization, not Decodable) because the exact
     /// shapes vary: ids may be strings or numbers, artists may be objects
     /// or plain strings.
     ///
-    /// Tries the PC web search first, then the Android search. An empty
-    /// body from both means Qishui search is unreachable from this network.
-    private func searchTracks(_ keyword: String) throws -> [QishuiTrack] {
+    /// Endpoint order per keyword form: PC → PC retry → Android (one
+    /// attempt per ID in androidIDPool, rotated). Retries (0.5 s apart)
+    /// only happen on transport error / timeout / empty body / error
+    /// payload; a well-formed answer with no tracks moves straight to
+    /// the next endpoint. Request budget: at most 2 PC + 3 Android = 5 search
+    /// requests per keyword form, so the whole Qishui chain (3 keyword
+    /// forms) is capped at 15 search requests, plus seo_track for a
+    /// matched track. Returns an empty list when every endpoint failed —
+    /// the caller then tries the next keyword form instead of giving up
+    /// on Qishui. Only cancellation throws.
+    private func searchTracks(_ keyword: String, form: String) throws -> [QishuiTrack] {
         if let url = pcSearchURL(keyword: keyword) {
-            do {
-                let data = try fetchData(from: url, session: searchSession)
-                let found = tracks(from: data)
-                if !found.isEmpty {
-                    writeDebugLog("[汽水音乐] PC search for '\(keyword)' returned \(found.count) tracks (\(data.count) bytes)")
+            pcAttempts: for attempt in 1...2 {
+                switch searchAttempt(label: "PC#\(attempt)", form: form, keyword: keyword, url: url) {
+                case .tracks(let found):
                     return found
+                case .retryable:
+                    if attempt == 1 { Thread.sleep(forTimeInterval: 0.5) }
+                case .exhausted:
+                    break pcAttempts
+                case .cancelled:
+                    throw URLError(.cancelled)
                 }
-                writeDebugLog("[汽水音乐] PC search for '\(keyword)' returned \(data.count) bytes, no tracks. Body: \(String(data: data, encoding: .utf8)?.prefix(200) ?? "<non-utf8>")")
-            } catch {
-                writeDebugLog("[汽水音乐] PC search for '\(keyword)' failed: \(error)")
             }
         }
-        if let url = androidSearchURL(keyword: keyword) {
-            do {
-                let data = try fetchData(from: url, session: searchSession, headers: [
-                    "User-Agent": Self.androidUA,
-                    "Content-Type": "application/json; charset=UTF-8",
-                ])
-                let found = tracks(from: data)
-                if !found.isEmpty {
-                    writeDebugLog("[汽水音乐] Android search for '\(keyword)' returned \(found.count) tracks (\(data.count) bytes)")
-                    return found
+        for (index, ids) in Self.androidIDPool.enumerated() {
+            guard let url = androidSearchURL(keyword: keyword, ids: ids) else { continue }
+            switch searchAttempt(label: "Android#\(index + 1)", form: form, keyword: keyword, url: url, headers: [
+                "User-Agent": Self.androidUA,
+                "Content-Type": "application/json; charset=UTF-8",
+            ]) {
+            case .tracks(let found):
+                return found
+            case .retryable:
+                if index < Self.androidIDPool.count - 1 {
+                    Thread.sleep(forTimeInterval: 0.5)
                 }
-                writeDebugLog("[汽水音乐] Android search for '\(keyword)' returned \(data.count) bytes, no tracks. Body: \(String(data: data, encoding: .utf8)?.prefix(200) ?? "<non-utf8>")")
-            } catch {
-                writeDebugLog("[汽水音乐] Android search for '\(keyword)' failed: \(error)")
+            case .exhausted:
+                writeDebugLog("[汽水音乐] Search form=\(form) keyword='\(keyword)' exhausted all endpoints")
+                return []
+            case .cancelled:
+                throw URLError(.cancelled)
             }
         }
-        writeDebugLog("[汽水音乐] Search for '\(keyword)' returned an empty body")
-        throw LyricsError.decodingError
+        writeDebugLog("[汽水音乐] Search form=\(form) keyword='\(keyword)' exhausted all endpoints")
+        return []
     }
 
     private func parseTrack(from item: [String: Any]) -> QishuiTrack? {
@@ -423,7 +514,7 @@ final class QishuiLyricsRepository: LyricsRepository {
             throw LyricsError.decodingError
         }
 
-        let data = try fetchData(from: url, session: seoSession)
+        let (data, _) = try fetchData(from: url, session: seoSession)
         guard !data.isEmpty,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw LyricsError.decodingError
@@ -472,7 +563,7 @@ final class QishuiLyricsRepository: LyricsRepository {
     /// Search candidates for the manual match UI. Qishui lyrics come
     /// from seo_track with real word timing, so hasWordTiming is true.
     func searchCandidates(keyword: String) throws -> [ManualMatchCandidate] {
-        let tracks = try searchTracks(keyword)
+        let tracks = try searchTracks(keyword, form: "manual")
         return tracks.map { track in
             ManualMatchCandidate(
                 provider: .qishui,
@@ -499,23 +590,26 @@ final class QishuiLyricsRepository: LyricsRepository {
     private func qishuiLyrics(_ query: LyricsSearchQuery) throws -> LyricsDto {
         let strippedTitle = query.title.strippedTrackTitle
 
-        let keywords = [
-            "\(strippedTitle) \(query.primaryArtist)",
-            strippedTitle,
-            query.primaryArtist,
+        // Keyword forms, one round each: title+artist → title → artist.
+        // A failed search (blocked, timed out, empty/error body) no longer
+        // abandons the remaining forms — searchTracks already retried
+        // across endpoints, and a different keyword can still succeed
+        // (e.g. the combined form tripping a filter the title alone
+        // does not). Duplicate forms are skipped.
+        let forms: [(label: String, keyword: String)] = [
+            ("title+artist", "\(strippedTitle) \(query.primaryArtist)"),
+            ("title", strippedTitle),
+            ("artist", query.primaryArtist),
         ]
 
-        for keyword in keywords {
-            guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+        var seenKeywords = Set<String>()
+        for form in forms {
+            let keyword = form.keyword.trimmingCharacters(in: .whitespaces)
+            guard !keyword.isEmpty, seenKeywords.insert(keyword).inserted else { continue }
 
-            let tracks: [QishuiTrack]
-            do {
-                tracks = try searchTracks(keyword)
-            } catch {
-                // The search itself failed (blocked, timed out, bad answer) —
-                // do not burn the other keyword forms on the same dead endpoint.
-                throw error
-            }
+            // Only cancellation throws; every other search failure comes
+            // back as an empty list and the next form gets its round.
+            let tracks = try searchTracks(keyword, form: form.label)
 
             guard let track = bestMatch(tracks: tracks, title: strippedTitle, artist: query.primaryArtist) else {
                 continue
