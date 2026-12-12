@@ -233,10 +233,9 @@ final class KaraokePlayerSweep {
     private var timer: Timer?
     private var didLogApply = false
     private var didLogLabels = false
-    private var didLogRegister = false
     private var lastGuardState = ""
     private var lastDiscovery: CFTimeInterval = 0
-    private var didLogDiscovery = false
+    private var lastDiscoveryLog = ""
 
     // One claimed preview label: what Spotify had there before we
     // replaced it (restored when our chain has no hit or replacement
@@ -264,7 +263,15 @@ final class KaraokePlayerSweep {
 
     private final class WeakView {
         weak var view: UIView?
-        init(_ view: UIView) { self.view = view }
+        // true: found by hierarchy discovery (plain-cover preview);
+        // false: registered by the Canvas hook. Discovery views are
+        // re-validated every scan and dropped when they stop
+        // looking like the single-line preview.
+        let discovered: Bool
+        init(_ view: UIView, discovered: Bool) {
+            self.view = view
+            self.discovered = discovered
+        }
     }
 
     func start() {
@@ -279,25 +286,41 @@ final class KaraokePlayerSweep {
         }
     }
 
-    func register(_ view: UIView) {
-        DispatchQueue.main.async {
+    func register(_ view: UIView, discovered: Bool = false) {
+        let add = {
             self.views.removeAll { $0.view == nil }
             if !self.views.contains(where: { $0.view === view }) {
-                self.views.append(WeakView(view))
-                if !self.didLogRegister {
-                    self.didLogRegister = true
-                    writeDebugLog("[Karaoke] player sweep registered view \(type(of: view)) frame \(view.frame)")
-                }
+                self.views.append(WeakView(view, discovered: discovered))
+                let windowFrame = view.convert(view.bounds, to: nil)
+                writeDebugLog("[Karaoke] player sweep registered \(discovered ? "discovered" : "canvas") view \(type(of: view)) windowFrame \(windowFrame) labels \(self.labels(in: view).count)")
             }
             self.start()
         }
+        if Thread.isMainThread { add() } else { DispatchQueue.main.async(execute: add) }
     }
 
     // Plain cover layout (no Canvas): the single-line preview lives
     // in some other Lyrics-named container the Canvas hook never
-    // sees. Scan the key window once a second for visible
-    // Lyrics-class containers holding a label, excluding our own
-    // karaoke/overlay views, and register them like Canvas views.
+    // sees. Scan the key window once a second for it.
+    //
+    // The full-lyrics CARD below the controls is the trap (user
+    // screenshot 2026-12-12, redesign-86): every card line is its
+    // own Lyrics-named container holding one label, so the old
+    // scan (Lyrics class, width > 100, 1-3 labels) registered
+    // every line and the sweep rewrote each one to the current
+    // line — the whole card became the same line repeated.
+    // A preview container is therefore required to look like ONE
+    // line above the title, not a list row:
+    // - 1-2 labels, container height <= 64pt, label font <= 27pt
+    // - centre in the upper 3/4 of the screen (preview sits above
+    //   the title; the card is below the controls)
+    // - not a cell/card class, no cell/collection/table/card
+    //   ancestor, no scroll view or button inside
+    // - not part of a vertical stack of >= 3 similar containers
+    //   (the card lines are evenly stacked; the preview is alone)
+    // Even then tick() claims at most ONE discovered container,
+    // and only when no Canvas preview is visible, so a heuristic
+    // miss can touch at most one stray label, never the card.
     private func discoverViews() {
         let now = CACurrentMediaTime()
         guard now - lastDiscovery >= 1 else { return }
@@ -309,8 +332,7 @@ final class KaraokePlayerSweep {
         func walk(_ view: UIView) {
             let name = String(describing: type(of: view))
             if name.contains("Karaoke") || name.contains("Hosting") { return }
-            if name.contains("Lyrics"), !view.isHidden, view.alpha > 0.01,
-               view.bounds.width > 100, (1...3).contains(labels(in: view).count) {
+            if name.contains("Lyrics"), !view.isHidden, view.alpha > 0.01 {
                 found.append(view)
             }
             for subview in view.subviews { walk(subview) }
@@ -323,12 +345,151 @@ final class KaraokePlayerSweep {
                 other !== candidate && other.isDescendant(of: candidate)
             }
         }
-        if !didLogDiscovery, !innermost.isEmpty {
-            didLogDiscovery = true
-            let names = innermost.map { "\(type(of: $0)) \($0.frame)" }.joined(separator: ", ")
-            writeDebugLog("[Karaoke] player sweep discovery: \(innermost.count) lyrics containers: \(names)")
+        var accepted: [UIView] = []
+        var rejected: [(view: UIView, reason: String)] = []
+        for candidate in innermost {
+            if let reason = discoveryRejection(candidate, window: window) {
+                rejected.append((candidate, reason))
+            } else {
+                accepted.append(candidate)
+            }
         }
-        for view in innermost { register(view) }
+        // Stacked-list rejection: group accepted containers that
+        // sit directly under each other at similar x/width; a
+        // group of 3+ is the lyrics card's lines, not a preview.
+        let sorted = accepted.sorted {
+            $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY
+        }
+        var clusters: [[UIView]] = []
+        for candidate in sorted {
+            let frame = candidate.convert(candidate.bounds, to: nil)
+            if var last = clusters.last, let previous = last.last {
+                let previousFrame = previous.convert(previous.bounds, to: nil)
+                if frame.minY - previousFrame.maxY < 80,
+                   abs(frame.minX - previousFrame.minX) < 24,
+                   abs(frame.width - previousFrame.width) < 40 {
+                    last.append(candidate)
+                    clusters[clusters.count - 1] = last
+                    continue
+                }
+            }
+            clusters.append([candidate])
+        }
+        accepted = []
+        for cluster in clusters {
+            if cluster.count >= 3 {
+                for candidate in cluster {
+                    rejected.append((candidate, "stacked-list(\(cluster.count))"))
+                }
+            } else {
+                accepted.append(contentsOf: cluster)
+            }
+        }
+        // Log accepted containers and rejection reasons whenever
+        // the picture changes (class/reason signature, so plain
+        // scrolling does not spam the log).
+        let signature = accepted.map { String(describing: type(of: $0)) }.joined(separator: ",")
+            + "|" + rejected.map { "\(type(of: $0.view)):\($0.reason)" }.sorted().joined(separator: ",")
+        if signature != lastDiscoveryLog, !accepted.isEmpty || !rejected.isEmpty {
+            lastDiscoveryLog = signature
+            let acceptedText = accepted.map {
+                "\(type(of: $0)) frame \($0.convert($0.bounds, to: nil)) labels \(labels(in: $0).count)"
+            }.joined(separator: ", ")
+            let rejectedText = rejected.map {
+                "\(type(of: $0.view)) frame \($0.view.convert($0.view.bounds, to: nil)) labels \(labels(in: $0.view).count) rejected \($0.reason)"
+            }.joined(separator: ", ")
+            writeDebugLog("[Karaoke] player sweep discovery: accepted [\(acceptedText)] rejected [\(rejectedText)]")
+        }
+        syncDiscovered(accepted)
+    }
+
+    // Why a Lyrics container is not the single-line preview, or
+    // nil when it passes every check.
+    private func discoveryRejection(_ view: UIView, window: UIWindow) -> String? {
+        let name = String(describing: type(of: view))
+        if name.contains("Cell") || name.contains("Card") {
+            return "cell/card-class"
+        }
+        let viewLabels = labels(in: view)
+        if !(1...2).contains(viewLabels.count) {
+            return "labels=\(viewLabels.count)"
+        }
+        if view.bounds.width <= 100 {
+            return "width=\(Int(view.bounds.width))"
+        }
+        if view.bounds.height > 64 {
+            return "height=\(Int(view.bounds.height))"
+        }
+        if let fontSize = viewLabels.compactMap({ $0.font?.pointSize }).max(),
+           fontSize > 27 {
+            return "font=\(Int(fontSize))"
+        }
+        let frame = view.convert(view.bounds, to: nil)
+        if frame.maxY <= 0 || frame.minY >= window.bounds.height {
+            return "offscreen"
+        }
+        if frame.midY > window.bounds.height * 0.75 {
+            return "lower-screen"
+        }
+        // The card's lines live in cells inside a collection/table
+        // under a card container; the preview does not.
+        var ancestor = view.superview
+        while let current = ancestor {
+            if current is UICollectionViewCell || current is UITableViewCell
+                || current is UICollectionView || current is UITableView {
+                return "cell/collection-ancestor"
+            }
+            let ancestorName = String(describing: type(of: current))
+            if ancestorName.contains("LyricsCard")
+                || ancestorName.contains("FullLyrics")
+                || ancestorName.contains("LyricsList")
+                || ancestorName.contains("LyricsPage")
+                || ancestorName.contains("LyricsCollection") {
+                return "card-ancestor(\(ancestorName))"
+            }
+            ancestor = current.superview
+        }
+        // A container wrapping a scrollable list or the card's
+        // share/expand buttons is not a one-line preview.
+        func containsListOrButton(_ view: UIView) -> Bool {
+            for subview in view.subviews {
+                if subview is UIScrollView || subview is UIButton {
+                    return true
+                }
+                if containsListOrButton(subview) { return true }
+            }
+            return false
+        }
+        if containsListOrButton(view) {
+            return "contains-scroll/button"
+        }
+        return nil
+    }
+
+    // Reconcile registered discovery views with the latest scan:
+    // views that no longer pass (scrolled into the card area,
+    // turned out to be card lines) are dropped and any label
+    // claimed inside them is handed back untouched.
+    private func syncDiscovered(_ accepted: [UIView]) {
+        let stale = views.filter { entry in
+            entry.discovered && !(entry.view.map { view in
+                accepted.contains { $0 === view }
+            } ?? false)
+        }
+        if !stale.isEmpty {
+            let staleViews = stale.compactMap(\.view)
+            views.removeAll { entry in
+                stale.contains { $0 === entry }
+            }
+            for (key, claim) in Array(claims) {
+                if let label = claim.label,
+                   staleViews.contains(where: { label.isDescendant(of: $0) }) {
+                    restore(claim)
+                    claims.removeValue(forKey: key)
+                }
+            }
+        }
+        for view in accepted { register(view, discovered: true) }
     }
 
     private func labels(in view: UIView) -> [UILabel] {
@@ -346,23 +507,25 @@ final class KaraokePlayerSweep {
     // shows our text — if Spotify already wrote something newer,
     // that newer text wins and is left alone.
     private func restoreAll() {
-        for claim in claims.values {
-            // Overlay teardown and alpha restore are unconditional:
-            // in overlay mode the label still holds Spotify's own
-            // text, so the text-match guard below would skip it and
-            // leave the native line invisible.
-            claim.overlayController?.view.removeFromSuperview()
-            guard let label = claim.label else { continue }
-            label.alpha = claim.originalAlpha
-            guard label.text?.trimmingCharacters(in: .whitespaces) == claim.appliedText
-            else { continue }
-            if let originalAttributed = claim.originalAttributed {
-                label.attributedText = originalAttributed
-            } else {
-                label.text = claim.originalText
-            }
-        }
+        for claim in claims.values { restore(claim) }
         claims.removeAll()
+    }
+
+    private func restore(_ claim: Claim) {
+        // Overlay teardown and alpha restore are unconditional:
+        // in overlay mode the label still holds Spotify's own
+        // text, so the text-match guard below would skip it and
+        // leave the native line invisible.
+        claim.overlayController?.view.removeFromSuperview()
+        guard let label = claim.label else { return }
+        label.alpha = claim.originalAlpha
+        guard label.text?.trimmingCharacters(in: .whitespaces) == claim.appliedText
+        else { return }
+        if let originalAttributed = claim.originalAttributed {
+            label.attributedText = originalAttributed
+        } else {
+            label.text = claim.originalText
+        }
     }
 
     // Pin the word-by-word overlay over the claimed label. Returns
@@ -482,7 +645,24 @@ final class KaraokePlayerSweep {
             $0.plainText.simplifiedChinese.trimmingCharacters(in: .whitespaces)
         })
 
-        for weakView in views {
+        // Claim at most one preview: visible Canvas containers
+        // win; otherwise only the topmost discovered container.
+        // Never sweep every discovered container — that is what
+        // rewrote every lyrics-card line to the current line.
+        let visible = views.filter { entry in
+            guard let view = entry.view else { return false }
+            return view.window != nil && !view.isHidden && view.alpha > 0.01
+        }
+        let canvasViews = visible.filter { !$0.discovered }
+        let discoveredViews = visible.filter { $0.discovered }.sorted {
+            ($0.view?.convert($0.view?.bounds ?? .zero, to: nil).minY ?? 0)
+                < ($1.view?.convert($1.view?.bounds ?? .zero, to: nil).minY ?? 0)
+        }
+        let activeViews = canvasViews.isEmpty
+            ? Array(discoveredViews.prefix(1)) : canvasViews
+        var touchedClaims: Set<ObjectIdentifier> = []
+
+        for weakView in activeViews {
             guard let view = weakView.view, view.window != nil,
                   !view.isHidden, view.alpha > 0.01 else { continue }
             let allLabels = labels(in: view)
@@ -503,6 +683,7 @@ final class KaraokePlayerSweep {
                 }
             guard let label = label else { continue }
             let key = ObjectIdentifier(label)
+            touchedClaims.insert(key)
 
             if var claim = claims[key] {
                 if claim.trackId != trackId {
@@ -585,6 +766,16 @@ final class KaraokePlayerSweep {
                 didLogApply = true
                 writeDebugLog("[Karaoke] player lyrics source replaced with '\(targetText)' (\(sungCount)/\(ranges.count) syllables sung, provider \(lyrics.providerName ?? "?"))")
             }
+        }
+
+        // Any claim not touched this tick belongs to a container
+        // that is no longer the chosen preview (scrolled away,
+        // Canvas took over, discovery dropped it): hand the label
+        // back — overlay removed, alpha and original text
+        // restored — instead of leaving our line painted on it.
+        for (key, claim) in Array(claims) where !touchedClaims.contains(key) {
+            restore(claim)
+            claims.removeValue(forKey: key)
         }
     }
 }
