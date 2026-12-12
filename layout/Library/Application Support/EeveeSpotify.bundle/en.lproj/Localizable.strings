@@ -1169,3 +1169,4 @@ manage_downloads_subtitle = "Pixie offline downloads";
 "spotify_did_not_confirm_the_removal" = "Spotify did not confirm the removal";
 "pixie_could_not_initialize_downloads_supported" = "Pixie could not initialize downloads (%@). Supported Spotify: %@. Detected: %@. Menu and logs remain available.";
 "spotify_did_not_confirm_removal_of_every" = "Spotify did not confirm removal of every selected track.";
+karaoke_glow_intensity = "Glow intensity";

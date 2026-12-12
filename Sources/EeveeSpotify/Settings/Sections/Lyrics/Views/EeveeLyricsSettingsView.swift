@@ -53,6 +53,16 @@ struct EeveeLyricsSettingsView: View {
                     }
                     Slider(value: $karaokeOptions.blurIntensity, in: 0...4, step: 0.1)
                 }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("karaoke_glow_intensity".localized)
+                        Spacer()
+                        Text(String(format: "%.1f", karaokeOptions.glowIntensity))
+                            .foregroundColor(.gray)
+                    }
+                    Slider(value: $karaokeOptions.glowIntensity, in: 0...2, step: 0.1)
+                }
             }
         } header: {
             Text("karaoke_section".localized)

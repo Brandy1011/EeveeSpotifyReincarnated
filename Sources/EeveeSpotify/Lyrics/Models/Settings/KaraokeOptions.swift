@@ -15,16 +15,19 @@ struct KaraokeOptions: Codable, Hashable {
     var reversedDirection = false
     var enabled = true
     var blurIntensity: Double = 1.5
+    /// Word glow strength multiplier; 0 turns the glow off.
+    var glowIntensity: Double = 1.0
 
-    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5) {
+    init(textAlignment: KaraokeTextAlignment = .center, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, glowIntensity: Double = 1.0) {
         self.textAlignment = textAlignment
         self.reversedDirection = reversedDirection
         self.enabled = enabled
         self.blurIntensity = blurIntensity
+        self.glowIntensity = glowIntensity
     }
 
     private enum CodingKeys: String, CodingKey {
-        case textAlignment, reversedDirection, enabled, blurIntensity
+        case textAlignment, reversedDirection, enabled, blurIntensity, glowIntensity
     }
 
     // Settings saved before these fields existed must keep decoding.
@@ -34,5 +37,6 @@ struct KaraokeOptions: Codable, Hashable {
         reversedDirection = try container.decodeIfPresent(Bool.self, forKey: .reversedDirection) ?? false
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         blurIntensity = try container.decodeIfPresent(Double.self, forKey: .blurIntensity) ?? 1.5
+        glowIntensity = try container.decodeIfPresent(Double.self, forKey: .glowIntensity) ?? 1.0
     }
 }

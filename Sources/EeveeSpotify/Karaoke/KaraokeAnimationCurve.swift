@@ -40,6 +40,9 @@ struct KaraokeAnimationCurve {
     ])
 
     // Matches GlowRange — ramps to full glow quickly, holds, fades by end.
+    // The curve itself still ends at 0; KaraokeWordView layers a weaker
+    // "already sung" glow floor on top for the active line, so sung words
+    // stay lit without changing the current word's peak.
     static let glow = KaraokeAnimationCurve(points: [
         (0, 0), (0.15, 1), (0.6, 1), (1, 0),
     ])

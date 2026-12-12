@@ -56,7 +56,7 @@ struct KaraokeLineView: View {
         // on one row and get clipped at the right edge (the #36 cut).
         KaraokeFlowLayout(spacing: hasCJK ? 0 : 8, alignment: alignment, maxWidth: availableWidth) {
             ForEach(Array(layout.words.enumerated()), id: \.offset) { _, word in
-                KaraokeWordView(syllables: word, currentMs: currentMs, isActiveLine: isActiveLine, isRTL: layout.isRTL, fontSize: fontSize)
+                KaraokeWordView(syllables: word, currentMs: currentMs, isActiveLine: isActiveLine, isRTL: layout.isRTL, fontSize: fontSize, isCJK: hasCJK)
             }
         }
         .frame(width: availableWidth)
@@ -76,6 +76,7 @@ private struct KaraokeWordView: View {
     let isActiveLine: Bool
     let isRTL: Bool
     let fontSize: CGFloat
+    let isCJK: Bool
 
     private var wordStartMs: Int { syllables.first?.startMs ?? 0 }
     private var wordEndMs: Int { syllables.last?.endMs ?? wordStartMs }
@@ -89,8 +90,37 @@ private struct KaraokeWordView: View {
     }
 
     private var scale: Double { KaraokeAnimationCurve.wordScale.value(at: wordProgress) }
-    private var glow: Double { KaraokeAnimationCurve.glow.value(at: wordProgress) }
     private var yOffsetFraction: Double { KaraokeAnimationCurve.yOffset.value(at: wordProgress) }
+
+    /// Two-tier glow (after LyricGlow's floating mode): the word being
+    /// sung glows at full strength along the curve, and words already
+    /// sung on the active line keep a weaker glow instead of going dark,
+    /// so the whole sung part of the line stays lit. The floor ramps in
+    /// with wordProgress so it meets the curve's fade-out without a jump.
+    /// CJK glows less: per-character word views sit edge to edge, so
+    /// neighbouring halos overlap and blur together sooner.
+    private var glow: Double {
+        let curveGlow = KaraokeAnimationCurve.glow.value(at: wordProgress)
+        guard isActiveLine else { return curveGlow }
+        let sungFloor = isCJK ? 0.25 : 0.35
+        return max(curveGlow, sungFloor * wordProgress)
+    }
+
+    private var glowSetting: Double { max(0, UserDefaults.karaokeOptions.glowIntensity) }
+
+    /// Light-blue halo, opacity capped at 0.55 (LyricGlow's floating
+    /// value) times the user's glow setting.
+    private var glowColor: Color {
+        Color(red: 0.47, green: 0.75, blue: 1.0)
+            .opacity(min(1, 0.55 * glow * glowSetting))
+    }
+
+    /// Radius scales with font size (~0.4em, 0.3em for CJK) instead of a
+    /// fixed 8pt, so the halo keeps its proportion at the active line's
+    /// larger size.
+    private var glowRadius: CGFloat {
+        fontSize * (isCJK ? 0.3 : 0.4) * CGFloat(glow * glowSetting)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -107,7 +137,7 @@ private struct KaraokeWordView: View {
         .scaleEffect(scale)
         // Curve offsets are em fractions of the syllable font size.
         .offset(y: CGFloat(yOffsetFraction) * fontSize)
-        .shadow(color: .white.opacity(glow * 0.8), radius: CGFloat(glow * 8))
+        .shadow(color: glowColor, radius: glowRadius)
         .animation(.linear(duration: 1.0 / 30.0), value: wordProgress)
     }
 }
