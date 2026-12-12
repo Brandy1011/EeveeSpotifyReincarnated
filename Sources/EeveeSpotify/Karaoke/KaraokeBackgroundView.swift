@@ -20,10 +20,17 @@ struct KaraokeBackgroundView: View {
     /// loader is observed so the background swaps to the blurred cover the
     /// moment the download lands.
     @ObservedObject var coverLoader: KaraokeCoverArtLoader
+    /// Portrait and landscape render their backdrop separately (Brandy:
+    /// 单独渲染，不能共用): portrait's base gradient runs top→bottom
+    /// (cover on top, lyrics below), landscape's runs leading→trailing
+    /// (cover left, lyrics right), each sampled from the matching cover
+    /// edges so the seam side blends into its own edge colors.
+    var isLandscape: Bool = false
     @State private var albumArtImage: UIImage?
     /// Gradient from the cover's edge colors; warm neutrals until a cover
     /// has been sampled. Never the old dark teal placeholders.
-    @State private var edgeGradientColors: [Color] = KaraokeBackgroundView.fallbackEdgeColors
+    @State private var verticalEdgeColors: [Color] = KaraokeBackgroundView.fallbackEdgeColors
+    @State private var horizontalEdgeColors: [Color] = KaraokeBackgroundView.fallbackEdgeColors
 
     /// The downloaded provider cover wins over the locator result.
     private var effectiveImage: UIImage? { coverLoader.image ?? albumArtImage }
@@ -38,7 +45,13 @@ struct KaraokeBackgroundView: View {
             // Base layer: edge-color gradient. Always present; it is what
             // the blurred cover fades into at its borders, and the whole
             // background while no cover image exists yet.
-            LinearGradient(colors: edgeGradientColors, startPoint: .top, endPoint: .bottom)
+            if isLandscape {
+                LinearGradient(colors: horizontalEdgeColors, startPoint: .leading, endPoint: .trailing)
+                    .ignoresSafeArea()
+            } else {
+                LinearGradient(colors: verticalEdgeColors, startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+            }
                 .ignoresSafeArea()
             // The cover itself, full-screen and heavily blurred — light and
             // soft. No dark overlay: the old 0.45 black overlay is what made
@@ -87,10 +100,14 @@ struct KaraokeBackgroundView: View {
 
     private func extractEdgeColors(from image: UIImage) {
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let edges = AlbumArtColorExtractor.edgeColors(from: image) else { return }
-            let colors = [Color(edges.top), Color(edges.middle), Color(edges.bottom)]
+            let vertical = AlbumArtColorExtractor.edgeColors(from: image)
+                .map { [Color($0.top), Color($0.middle), Color($0.bottom)] }
+            let horizontal = AlbumArtColorExtractor.horizontalEdgeColors(from: image)
+                .map { [Color($0.left), Color($0.middle), Color($0.right)] }
+            guard vertical != nil || horizontal != nil else { return }
             DispatchQueue.main.async {
-                edgeGradientColors = colors
+                if let vertical { verticalEdgeColors = vertical }
+                if let horizontal { horizontalEdgeColors = horizontal }
             }
         }
     }

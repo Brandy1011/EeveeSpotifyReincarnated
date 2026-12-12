@@ -110,6 +110,47 @@ struct AlbumArtColorExtractor {
         return (top: top, middle: middle, bottom: bottom)
     }
 
+    /// Left/right counterpart of edgeColors for the landscape backdrop:
+    /// colors along the image's left columns, right columns, and the
+    /// top/bottom bands between them, so the landscape base gradient can
+    /// run leading→trailing and match the cover's right edge where it
+    /// feathers into the lyrics column.
+    static func horizontalEdgeColors(from image: UIImage) -> (left: UIColor, middle: UIColor, right: UIColor)? {
+        guard let pixels = downsampledPixels(image, targetSize: 32) else { return nil }
+        let size = 32
+        func average(_ indices: [Int]) -> UIColor? {
+            var rSum = 0, gSum = 0, bSum = 0, count = 0
+            for i in indices {
+                let (r, g, b, a) = pixels[i]
+                guard a > 200 else { continue }
+                let brightness = (r + g + b) / 3
+                guard brightness > 12 && brightness < 248 else { continue }
+                rSum += r; gSum += g; bSum += b; count += 1
+            }
+            guard count > 0 else { return nil }
+            return UIColor(
+                red: CGFloat(rSum / count) / 255.0,
+                green: CGFloat(gSum / count) / 255.0,
+                blue: CGFloat(bSum / count) / 255.0,
+                alpha: 1.0
+            )
+        }
+        var leftIndices: [Int] = []
+        var rightIndices: [Int] = []
+        var bandIndices: [Int] = []
+        for y in 0..<size {
+            for x in 0..<size {
+                let i = y * size + x
+                if x < 5 { leftIndices.append(i) }
+                if x >= size - 5 { rightIndices.append(i) }
+                if (y < 5 || y >= size - 5) && x >= 5 && x < size - 5 { bandIndices.append(i) }
+            }
+        }
+        guard let left = average(leftIndices), let right = average(rightIndices) else { return nil }
+        let middle = average(bandIndices) ?? left
+        return (left: left, middle: middle, right: right)
+    }
+
     /// Renders the image into a small RGBA buffer and returns each pixel
     /// as (r, g, b, a) in 0...255. Downsampling first keeps this cheap —
     /// we don't need per-pixel precision on a 1000x1000 album art image,

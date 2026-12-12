@@ -81,7 +81,7 @@ struct KaraokeLyricsView: View {
             // the Liquid Glass background used to replace it entirely on
             // iOS 26+ (glass over the underlying player), which is why #35
             // showed a muddy brown wash instead of the blurred cover.
-            KaraokeBackgroundView(coverLoader: coverLoader)
+            KaraokeBackgroundView(coverLoader: coverLoader, isLandscape: isLandscape)
                 .frame(width: screenWidth, height: screenHeight)
                 .clipped()
             if let lyrics = model.lyrics {
@@ -148,7 +148,7 @@ struct KaraokeLyricsView: View {
         // share the same width, same 20pt margins.
         let coverHeight = screenWidth * coverAspect
         return VStack(alignment: .leading, spacing: 0) {
-            coverView(width: screenWidth, height: coverHeight, isLandscape: false)
+            portraitCoverView(width: screenWidth, height: coverHeight)
             titleRow
                 .frame(width: screenWidth)
                 .gesture(dismissDrag)
@@ -184,7 +184,7 @@ struct KaraokeLyricsView: View {
         }
         let columnWidth = max(0, screenWidth - coverWidth)
         return HStack(alignment: .top, spacing: 0) {
-            coverView(width: coverWidth, height: coverHeight, isLandscape: true)
+            landscapeCoverView(width: coverWidth, height: coverHeight)
                 .frame(width: coverWidth, height: screenHeight, alignment: .bottomLeading)
             // The right column is a full-height panel: its scrim
             // background fills the column edge-to-edge (top/bottom/
@@ -210,16 +210,18 @@ struct KaraokeLyricsView: View {
             }
             .padding(.trailing, safeInsets.right)
             .frame(width: columnWidth, height: screenHeight, alignment: .top)
-            .background(lyricsScrim)
+            .background(landscapeLyricsScrim)
         }
         .frame(width: screenWidth, height: screenHeight, alignment: .topLeading)
     }
 
-    /// The big cover, full-bleed in its area, showing the WHOLE image
-    /// (scaledToFit — never cropped, never full-screen). Tapping it does
-    /// nothing (no enlarge). The drag handle overlays its top center;
-    /// swiping down on the cover leaves the lyrics view.
-    private func coverView(width: CGFloat, height: CGFloat, isLandscape: Bool) -> some View {
+    /// The cover image itself — the ONLY part portrait and landscape
+    /// share. Edge feathering and borders are rendered separately per
+    /// orientation below (Brandy: 竖屏和横屏要单独渲染，不能共用，边框也是):
+    /// the old shared 14% linear fade + shared vertical scrim left a hard
+    /// horizontal seam under the portrait cover and a hard vertical seam
+    /// right of the landscape cover.
+    private var coverImage: some View {
         ZStack {
             if let image = coverLoader.image {
                 Image(uiImage: image)
@@ -232,34 +234,83 @@ struct KaraokeLyricsView: View {
                     .foregroundColor(.white.opacity(0.35))
             }
         }
-        .frame(width: width, height: height)
-        // No .clipped(): scaledToFit already fits the whole image inside
-        // the frame, and clipping is what cut the cover's edges in
-        // landscape on #36 (the "G.E.M." letters and bottom text). The
-        // fade mask below only fades alpha; it never cuts pixels.
-        // The cover's trailing edge fades into the blurred background
-        // (bottom in portrait, right in landscape) — no hard line.
-        .mask(coverFadeMask(width: width, height: height, isLandscape: isLandscape))
-        .contentShape(Rectangle())
-        .overlay(alignment: .top) { dragHandleZone }
-        .gesture(dismissDrag)
     }
 
-    /// Fade mask for the cover's trailing edge. The cover frame is now
-    /// exactly the fitted image size, so the last 14% of the frame is
-    /// the last 14% of the image: it melts gradually into the blurred
-    /// background (bottom in portrait, right in landscape) with no hard
-    /// line and no eaten cover.
-    private func coverFadeMask(width: CGFloat, height: CGFloat, isLandscape: Bool) -> some View {
-        LinearGradient(
-            stops: [
-                .init(color: .black, location: 0),
-                .init(color: .black, location: 0.86),
-                .init(color: .clear, location: 1),
-            ],
-            startPoint: isLandscape ? .leading : .top,
-            endPoint: isLandscape ? .trailing : .bottom
-        )
+    /// Portrait cover: flush top/left/right (no border on the flush
+    /// sides), bottom edge feathered into the blurred background with a
+    /// long multi-stop ease — the old single linear ramp over the last
+    /// 14% read as a visible horizontal band where the fade started.
+    /// A hairline highlight along the feathered bottom edge replaces a
+    /// hard border.
+    private func portraitCoverView(width: CGFloat, height: CGFloat) -> some View {
+        coverImage
+            .frame(width: width, height: height)
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.76),
+                        .init(color: .black.opacity(0.72), location: 0.88),
+                        .init(color: .black.opacity(0.32), location: 0.96),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(LinearGradient(
+                        colors: [.clear, .white.opacity(0.16), .clear],
+                        startPoint: .leading, endPoint: .trailing))
+                    .frame(height: 1)
+                    .padding(.horizontal, 24)
+            }
+            .contentShape(Rectangle())
+            .overlay(alignment: .top) { dragHandleZone }
+            .gesture(dismissDrag)
+    }
+
+    /// Landscape cover: flush left/bottom (no border there), right edge
+    /// feathered horizontally into the lyrics column, top edge softened
+    /// too (the 12pt top gap otherwise shows a hard top line against the
+    /// blurred background). Hairline highlight on the feathered right
+    /// edge only. No vertical bottom fade — that is portrait-only.
+    private func landscapeCoverView(width: CGFloat, height: CGFloat) -> some View {
+        coverImage
+            .frame(width: width, height: height)
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.78),
+                        .init(color: .black.opacity(0.70), location: 0.89),
+                        .init(color: .black.opacity(0.30), location: 0.96),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .leading, endPoint: .trailing
+                )
+            )
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.25), location: 0),
+                        .init(color: .black, location: 0.07),
+                        .init(color: .black, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+            .overlay(alignment: .trailing) {
+                Rectangle()
+                    .fill(LinearGradient(
+                        colors: [.clear, .white.opacity(0.16), .clear],
+                        startPoint: .top, endPoint: .bottom))
+                    .frame(width: 1)
+                    .padding(.vertical, 24)
+            }
+            .contentShape(Rectangle())
+            .overlay(alignment: .top) { dragHandleZone }
+            .gesture(dismissDrag)
     }
 
     /// Thin white drag handle at the top center of the cover (LyricsNow).
@@ -346,20 +397,61 @@ struct KaraokeLyricsView: View {
         // blurred cover, as in LyricsNow.
     }
 
-    /// Subtle scrim behind the lyrics, fading in from the top, so the
-    /// white lyrics stay readable on the light blurred background
-    /// without darkening the whole view. Portrait hangs it on the
-    /// scroll view; landscape hangs it on the whole right column so
-    /// the panel fills the full height edge-to-edge.
-    private var lyricsScrim: LinearGradient {
+    /// Portrait scrim: vertical, fading in below the title row and back
+    /// out at the bottom so neither the top nor the bottom edge of the
+    /// lyrics area shows a hard horizontal line against the background.
+    private var portraitLyricsScrim: LinearGradient {
         LinearGradient(
             stops: [
                 .init(color: Color.black.opacity(0.0), location: 0),
-                .init(color: Color.black.opacity(0.10), location: 0.25),
-                .init(color: Color.black.opacity(0.22), location: 1),
+                .init(color: Color.black.opacity(0.14), location: 0.22),
+                .init(color: Color.black.opacity(0.22), location: 0.55),
+                .init(color: Color.black.opacity(0.10), location: 1),
             ],
-            startPoint: .top,
-            endPoint: .bottom
+            startPoint: .top, endPoint: .bottom
+        )
+    }
+
+    /// Landscape scrim: HORIZONTAL — fades in from the cover's feathered
+    /// right edge so the column blends out of the cover, then holds.
+    /// The old shared vertical scrim darkened the column top-to-bottom
+    /// and left the cover/column seam hard (Brandy: 横屏歌词左边过渡不自然）.
+    private var landscapeLyricsScrim: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: Color.black.opacity(0.0), location: 0),
+                .init(color: Color.black.opacity(0.14), location: 0.20),
+                .init(color: Color.black.opacity(0.20), location: 0.55),
+                .init(color: Color.black.opacity(0.20), location: 1),
+            ],
+            startPoint: .leading, endPoint: .trailing
+        )
+    }
+
+    /// Portrait lyrics edge mask: lines fade out at the top and bottom
+    /// of the scroll area instead of being cut by a hard edge.
+    private var portraitLyricsEdgeMask: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: 0.08),
+                .init(color: .black, location: 0.92),
+                .init(color: .clear, location: 1),
+            ],
+            startPoint: .top, endPoint: .bottom
+        )
+    }
+
+    /// Landscape lyrics edge mask: lines fade in from the left (cover
+    /// side) only. No top/bottom fade — that is portrait-only rendering.
+    private var landscapeLyricsEdgeMask: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: 0.10),
+                .init(color: .black, location: 1),
+            ],
+            startPoint: .leading, endPoint: .trailing
         )
     }
 
@@ -378,9 +470,10 @@ struct KaraokeLyricsView: View {
         }
         .background {
             if showScrim {
-                lyricsScrim
+                portraitLyricsScrim
             }
         }
+        .mask(isLandscape ? AnyView(landscapeLyricsEdgeMask) : AnyView(portraitLyricsEdgeMask))
     }
 
     /// Which provider the lyrics came from (e.g. "QQ音乐"), as a floating
