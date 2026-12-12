@@ -195,9 +195,11 @@ func activateKaraokeHooks() {
 // closes that gap at the label: when our chain has a hit for the
 // current track, the preview label's text is set to OUR current
 // line (Simplified) on the 0.1s timer, re-applied whenever
-// Spotify writes its own text back, with the word sweep painted on
-// top when real syllable timing exists (line-only Kugou shows
-// plain). No hit, or 禁用歌词替换 on, restores/leaves the native
+// Spotify writes its own text back. Plain line-by-line only
+// (Brandy 2026-12-12): no word sweep, glow, shadow, dimming or
+// any other effect on the native single line — the label keeps
+// its own native styling, only the text is ours. No hit, or
+// 禁用歌词替换 on, restores/leaves the native
 // text untouched — no lyrics is better than wrong lyrics.
 // Spotify's lyrics preview view class is known
 // (CanvasNowPlayingLyricsView, already hooked by PlayerDeclutter),
@@ -246,7 +248,7 @@ final class KaraokePlayerSweep {
     // re-ranked by label text every 0.1s tick, and Spotify
     // rewriting cell texts during a page scroll could flip the
     // chosen cell back and forth, restoring/remounting the
-    // overlay each flip. A switch away from the claimed cell
+    // line each flip. A switch away from the claimed cell
     // must win for several consecutive ticks first.
     private var pendingClaimSwitchKey: ObjectIdentifier?
     private var pendingClaimSwitchTicks = 0
@@ -262,8 +264,6 @@ final class KaraokePlayerSweep {
         var originalAttributed: NSAttributedString?
         var trackId: String
         var appliedText: String
-        var appliedSungCount: Int
-        var originalAlpha: CGFloat = 1
     }
     private var claims: [ObjectIdentifier: Claim] = [:]
 
@@ -279,8 +279,8 @@ final class KaraokePlayerSweep {
         var score: Int
         // Last discovery scan that accepted this container; a
         // claimed container gets a grace window after its last
-        // acceptance instead of being dropped (and its overlay
-        // unmounted) on one transient score/cluster change.
+        // acceptance instead of being dropped (and its claim
+        // restored) on one transient score/cluster change.
         var lastAcceptedAt: CFTimeInterval = 0
         init(_ view: UIView, discovered: Bool, score: Int = 0) {
             self.view = view
@@ -594,8 +594,8 @@ final class KaraokePlayerSweep {
             // Grace for the container holding the live claim: one
             // scan rejecting it (score drift as the pager scrolls,
             // cluster regrouping with card rows) used to restore
-            // the native line and unmount the overlay, then the
-            // next scan remounted — visible 逐字/逐行 flicker.
+            // the native line, then the next scan re-claimed
+            // it — visible flicker.
             // Keep it while it is still in a window and was
             // accepted within the last 3s; tick() still only
             // claims it while visible, and the untouched-claim
@@ -648,7 +648,6 @@ final class KaraokePlayerSweep {
 
     private func restore(_ claim: Claim, reason: String) {
         guard let label = claim.label else { return }
-        label.alpha = claim.originalAlpha
         guard label.text?.trimmingCharacters(in: .whitespaces) == claim.appliedText
         else { return }
         if let originalAttributed = claim.originalAttributed {
@@ -685,7 +684,7 @@ final class KaraokePlayerSweep {
         // tracker reports a different song, so normal playback
         // (tracker in step) is unaffected. Claim/latch below key
         // off this same id, so the switch clears the per-track
-        // latch and remounts the overlay on the new line.
+        // latch and re-claims on the new line.
         let trackerTrackId = KaraokePlaybackTracker.shared.currentTrackId()
         let displayKey = KaraokeLyricsStore.shared.liveDisplayKey(trackerTrackId: trackerTrackId)
         let trackId = displayKey ?? trackerTrackId
@@ -703,7 +702,7 @@ final class KaraokePlayerSweep {
         guard replacing, let trackId = trackId,
               let lyrics = lyrics, !lyrics.lines.isEmpty else {
             // Same-track lyrics gap (re-fetch settle-remove before
-            // republish): keep the mounted overlay for up to 2s
+            // republish): keep our line up for up to 2s
             // instead of restoring the native plain line and
             // remounting around the gap. Track change, replacement
             // switched off, or a longer gap restores immediately.
@@ -718,11 +717,9 @@ final class KaraokePlayerSweep {
             return
         }
 
-        // Line selection must use the same clock as the overlay
-        // fill (position + sync offset): selecting on the raw
-        // position while the fill ran offset left the outgoing
-        // line fully sung flat-white for the offset duration at
-        // every line boundary (or swapped early unsung).
+        // Line selection uses position + sync offset, the same
+        // clock the custom view fills on, so the native line
+        // swaps in step with it.
         let positionMs = KaraokePlaybackTracker.shared.currentPositionMs()
             + Int(UserDefaults.karaokeOptions.syncOffsetSeconds * 1000)
         // Before the first line starts, show that first line unsung,
@@ -730,31 +727,14 @@ final class KaraokePlayerSweep {
         guard let line = lyrics.lines.last(where: { positionMs >= $0.startMs })
                 ?? lyrics.lines.first else { return }
 
-        // Build the Simplified plain text with each syllable's range,
-        // mirroring KaraokeSyllableDto.plainText spacing.
-        var plain = ""
-        var ranges: [(range: NSRange, endMs: Int)] = []
-        var previousIsPartOfWord = false
-        for syllable in line.syllables {
-            if !plain.isEmpty && !previousIsPartOfWord {
-                plain += " "
-            }
-            let text = syllable.text.simplifiedChinese
-            let location = (plain as NSString).length
-            plain += text
-            ranges.append((NSRange(location: location, length: (text as NSString).length), syllable.endMs))
-            previousIsPartOfWord = syllable.isPartOfWord
-        }
-        let targetText = plain.trimmingCharacters(in: .whitespaces)
+        // Simplified plain text of the current line, shown whole:
+        // line-by-line, no per-syllable sweep or any other effect.
+        let targetText = line.plainText.simplifiedChinese
+            .trimmingCharacters(in: .whitespaces)
         guard !targetText.isEmpty else {
             restoreAll(reason: "empty-line")
             return
         }
-        // Line-by-line (Brandy 2026-12-12: native single line back
-        // to line-by-line): the whole line shows at once, no
-        // per-syllable sweep. Word-by-word stays in the custom
-        // lyrics view only.
-        let sungCount = ranges.count
 
         // Every line of ours, for recognising a label Spotify already
         // filled from the replaced color-lyrics payload.
@@ -798,7 +778,7 @@ final class KaraokePlayerSweep {
         // consecutive ticks (0.3s) before the claim moves.
         // Legit pager advances satisfy that quickly; a one-tick
         // text-rank flip during Spotify's cell rewrite does not,
-        // so the overlay no longer unmounts/remounts on flips.
+        // so the claim no longer restores/re-claims on flips.
         // No live claim, or the claimed cell no longer visible,
         // switches immediately.
         var chosenDiscovered = discoveredViews.first
@@ -869,7 +849,6 @@ final class KaraokePlayerSweep {
                     }
                     claim.trackId = trackId
                     claim.appliedText = ""
-                    claim.appliedSungCount = -1
                     claims[key] = claim
                 }
             } else {
@@ -878,48 +857,50 @@ final class KaraokePlayerSweep {
                     originalText: label.text,
                     originalAttributed: label.attributedText,
                     trackId: trackId,
-                    appliedText: "",
-                    appliedSungCount: -1,
-                    originalAlpha: label.alpha
+                    appliedText: ""
                 )
             }
 
-            // Native single line is line-by-line only: no overlay
-            // is ever mounted here (word-by-word + glow live in
-            // the custom lyrics view). The claimed label below is
-            // painted whole-line white and swaps per line.
+            // Native single line is plain line-by-line only: no
+            // overlay, word sweep, glow, shadow, dimming or forced
+            // colour (word-by-word + glow live in the custom
+            // lyrics view). Only the text is ours; the label keeps
+            // Spotify's own native styling.
             logClaimMode("line", trackId: trackId, line: line, lyrics: lyrics)
 
-            // Already showing our line with the right sweep state:
-            // leave it (Spotify writing its own text back changes
-            // label.text and falls through to re-replace below).
+            // Already showing our line: leave it (Spotify writing
+            // its own text back changes label.text and falls
+            // through to re-replace below).
             if claims[key]?.appliedText == targetText,
-               claims[key]?.appliedSungCount == sungCount,
                label.text?.trimmingCharacters(in: .whitespaces) == targetText {
                 continue
             }
 
-            let attributed = NSMutableAttributedString(
-                string: targetText,
-                attributes: [
-                    .font: label.font as Any,
-                    .foregroundColor: UIColor.white,
-                ]
-            )
-            label.attributedText = attributed
+            // Reuse the attributes Spotify itself had on this
+            // label (captured before our first write, refreshed
+            // on track change) so font/colour/shadow stay exactly
+            // native; plain text when it had none, which likewise
+            // uses the label's own configured styling.
+            if let original = claims[key]?.originalAttributed,
+               original.length > 0 {
+                let attributes = original.attributes(at: 0, effectiveRange: nil)
+                label.attributedText = NSAttributedString(
+                    string: targetText, attributes: attributes)
+            } else {
+                label.text = targetText
+            }
             claims[key]?.appliedText = targetText
-            claims[key]?.appliedSungCount = sungCount
             if !didLogApply {
                 didLogApply = true
-                writeDebugLog("[Karaoke] player lyrics source replaced with '\(targetText)' (\(sungCount)/\(ranges.count) syllables sung, provider \(lyrics.providerName ?? "?"))")
+                writeDebugLog("[Karaoke] player lyrics source replaced with '\(targetText)' (plain line-by-line, provider \(lyrics.providerName ?? "?"))")
             }
         }
 
         // Any claim not touched this tick belongs to a container
         // that is no longer the chosen preview (scrolled away,
         // Canvas took over, discovery dropped it): hand the label
-        // back — alpha and original text
-        // restored — instead of leaving our line painted on it.
+        // back with its original text instead of leaving our
+        // line on it.
         for (key, claim) in Array(claims) where !touchedClaims.contains(key) {
             restore(claim, reason: "claim-moved")
             claims.removeValue(forKey: key)
