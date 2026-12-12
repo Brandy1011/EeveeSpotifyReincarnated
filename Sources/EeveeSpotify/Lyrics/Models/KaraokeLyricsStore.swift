@@ -145,6 +145,28 @@ final class KaraokeLyricsStore {
         return displayStaleTrackId
     }
 
+    /// Display key only while it still describes the playing song:
+    /// the tracker reports it, reports nothing, or is still stuck
+    /// on the stale previous-song id the custom view ignored when
+    /// it followed Now Playing onto the synthetic key. Once the
+    /// tracker reports any other id it has caught up (or moved
+    /// on), and the remembered display key must not drag readers
+    /// back to an earlier song. The key deliberately survives the
+    /// custom view closing: returning to the native player, the
+    /// single-line overlay reads lyrics by this key — keyed off
+    /// the stale tracker id alone it kept showing the previous
+    /// song's line (Brandy 2026-12-12: 自定义视图歌词封面随歌切了，
+    /// 回原生单行逐字没切).
+    func liveDisplayKey(trackerTrackId: String?) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard let displayKey else { return nil }
+        if trackerTrackId == nil || trackerTrackId == displayKey
+            || trackerTrackId == displayStaleTrackId {
+            return displayKey
+        }
+        return nil
+    }
+
     func notify() {
         DispatchQueue.main.async { NotificationCenter.default.post(name: .eeveeKaraokeLyricsChanged, object: nil) }
     }

@@ -767,7 +767,7 @@ final class KaraokePlayerSweep {
         guard entry != lastClaimModeLog else { return }
         lastClaimModeLog = entry
         let wordLines = lyrics.lines.filter { $0.syllables.count > 1 }.count
-        writeDebugLog("[Karaoke] native line claim mode=\(mode) syllables=\(line.syllables.count) wordLines=\(wordLines)/\(lyrics.lines.count) latched=\(overlayLatchedTrackId == trackId) provider=\(lyrics.providerName ?? "?")")
+        writeDebugLog("[Karaoke] native line claim mode=\(mode) key=\(trackId) line='\(line.plainText)' syllables=\(line.syllables.count) wordLines=\(wordLines)/\(lyrics.lines.count) latched=\(overlayLatchedTrackId == trackId) provider=\(lyrics.providerName ?? "?")")
     }
 
     private func tick() {
@@ -777,9 +777,23 @@ final class KaraokePlayerSweep {
 
         // 禁用歌词替换: native source stays Spotify's.
         let replacing = UserDefaults.lyricsSource.isReplacingLyrics
-        let trackId = KaraokePlaybackTracker.shared.currentTrackId()
+        // Read lyrics by the custom view's display key while it is
+        // live (synthetic Now Playing key included), not only by
+        // the tracker id: after the custom view followed a track
+        // change onto the synthetic key, the tracker was still
+        // stuck on the previous song, so returning to the native
+        // player left the single line on the old song's lyrics
+        // even though cover/lyrics had switched in the custom
+        // view. liveDisplayKey drops the remembered key once the
+        // tracker reports a different song, so normal playback
+        // (tracker in step) is unaffected. Claim/latch below key
+        // off this same id, so the switch clears the per-track
+        // latch and remounts the overlay on the new line.
+        let trackerTrackId = KaraokePlaybackTracker.shared.currentTrackId()
+        let displayKey = KaraokeLyricsStore.shared.liveDisplayKey(trackerTrackId: trackerTrackId)
+        let trackId = displayKey ?? trackerTrackId
         let lyrics = trackId.flatMap { KaraokeLyricsStore.shared.lyrics(forTrackId: $0) }
-        let guardState = "views=\(views.count) replacing=\(replacing) track=\(trackId ?? "nil") lyrics=\(lyrics?.lines.count ?? -1) nativeLine=\(UserDefaults.karaokeOptions.nativeLineKaraoke)"
+        let guardState = "views=\(views.count) replacing=\(replacing) track=\(trackId ?? "nil") tracker=\(trackerTrackId ?? "nil") display=\(displayKey ?? "nil") lyrics=\(lyrics?.lines.count ?? -1) nativeLine=\(UserDefaults.karaokeOptions.nativeLineKaraoke)"
         if guardState != lastGuardState {
             lastGuardState = guardState
             writeDebugLog("[Karaoke] player sweep state: \(guardState)")

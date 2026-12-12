@@ -107,9 +107,13 @@ struct ManualLyricsMatchView: View {
     /// appear, so a track change while searching can't save the pick
     /// against the previous song.
     private func resolvePickKeys() -> (primary: String, all: [String]) {
-        let displayKey = KaraokeLyricsStore.shared.currentDisplayKey()
-        let stale = KaraokeLyricsStore.shared.currentDisplayStaleTrackId()
         let reported = KaraokePlaybackTracker.shared.currentTrackId()
+        // Live key only: the remembered display key now survives
+        // the custom view closing (native line reads it), so a
+        // pick after the tracker moved on must not save against
+        // an earlier song's synthetic key.
+        let displayKey = KaraokeLyricsStore.shared.liveDisplayKey(trackerTrackId: reported)
+        let stale = KaraokeLyricsStore.shared.currentDisplayStaleTrackId()
         var keys: [String] = []
         for key in [displayKey, reported] {
             if let key, !key.isEmpty, key != stale, !keys.contains(key) {

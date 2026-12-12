@@ -516,9 +516,9 @@ func fetchLyricsForNowPlaying(title: String, artist: String, storeKey: String,
 /// display key (synthetic Now Playing key included), and the tracker
 /// real id — minus the stale previous-song id the view is ignoring.
 private func manualMatchPublishKeys(pickKey: String) -> [String] {
-    let displayKey = KaraokeLyricsStore.shared.currentDisplayKey()
-    let stale = KaraokeLyricsStore.shared.currentDisplayStaleTrackId()
     let reported = KaraokePlaybackTracker.shared.currentTrackId()
+    let displayKey = KaraokeLyricsStore.shared.liveDisplayKey(trackerTrackId: reported)
+    let stale = KaraokeLyricsStore.shared.currentDisplayStaleTrackId()
     var keys: [String] = []
     for key in [pickKey, displayKey, reported] {
         if let key, !key.isEmpty, key != stale, !keys.contains(key) {

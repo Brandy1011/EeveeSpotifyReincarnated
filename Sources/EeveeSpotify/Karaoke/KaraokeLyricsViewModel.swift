@@ -115,7 +115,11 @@ final class KaraokeLyricsViewModel: ObservableObject {
     }
 
     deinit {
-        KaraokeLyricsStore.shared.clearDisplayKey(ifMatches: trackId)
+        // Display key intentionally NOT cleared: back on the native
+        // player, the single-line overlay reads lyrics by it while
+        // the tracker is still stuck on the stale previous-song id.
+        // liveDisplayKey(trackerTrackId:) stops honouring it once
+        // the tracker reports a different song.
         pollTimer?.invalidate()
         retryWork?.cancel()
         if let observer { NotificationCenter.default.removeObserver(observer) }
